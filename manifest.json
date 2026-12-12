@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "hemmem.wireguard",
   "name": "WireGuard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "hemmem",
   "license": "MIT",
-  "description": "Turn NetworkManager WireGuard tunnels on and off from the bar, see their traffic, and import .conf files.",
+  "description": "Turn NetworkManager WireGuard tunnels on and off from the bar, see their speed and traffic, get warned when a tunnel overlaps your network, and import .conf files.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,30 +14,33 @@
   },
   "barWidget": {
     "displayName": "WireGuard",
-    "description": "Toggle WireGuard tunnels, see traffic, import .conf files.",
+    "description": "Toggle WireGuard tunnels, see speed and overlaps, import .conf files.",
     "category": "Network",
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "refreshIntervalSec": 15,
-      "primaryConnection": ""
+      "primaryConnection": "",
+      "notifications": "All"
     },
     "schema": [
-      {
-        "key": "refreshIntervalSec",
-        "type": "integer",
-        "label": "Refresh interval (seconds)",
-        "min": 5,
-        "max": 3600,
-        "step": 5,
-        "defaultValue": 15
-      },
       {
         "key": "primaryConnection",
         "type": "string",
         "label": "Right-click tunnel",
         "defaultValue": "",
         "description": "Connection name that right-click toggles. Empty uses the first WireGuard connection."
+      },
+      {
+        "key": "notifications",
+        "type": "enum",
+        "label": "Notifications",
+        "options": [
+          "All",
+          "Problems only",
+          "Off"
+        ],
+        "defaultValue": "All",
+        "description": "All: connects, disconnects, imports and problems. Problems only: failures and network overlaps."
       }
     ]
   }

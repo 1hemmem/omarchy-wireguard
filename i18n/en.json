@@ -2,10 +2,28 @@
   "title": "WireGuard",
   "tooltip.none": "WireGuard: off",
   "tooltip.active": "WireGuard: %1",
-  "empty": "No WireGuard connections",
+  "empty": "No WireGuard connections yet. Import a .conf file with the button above.",
   "off": "Off",
   "traffic": "↓ %1   ↑ %2",
+  "speed": "↓ %1/s   ↑ %2/s",
+  "overlap": "Overlaps your network %1 (%2)",
+  "details.address": "Address",
+  "details.endpoint": "Endpoint",
+  "details.routes": "Routes",
+  "details.autoconnect": "Start automatically",
   "import": "Import .conf…",
   "import.title": "Import a WireGuard config",
-  "import.failed": "The file chooser did not open"
+  "import.failed": "The file chooser did not open",
+  "notify.connected": "%1 connected",
+  "notify.disconnected": "%1 disconnected",
+  "notify.failed": "WireGuard action failed",
+  "notify.overlap": "%1 overlaps your network",
+  "notify.imported": "WireGuard tunnel imported",
+  "notify.importedBody": "It starts automatically. Turn that off in its details.",
+  "hero.on": {
+    "one": "%1 tunnel on",
+    "other": "%1 tunnels on"
+  },
+  "hero.off": "All tunnels off",
+  "section.tunnels": "Tunnels · %1"
 }
