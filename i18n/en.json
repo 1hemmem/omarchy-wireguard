@@ -1,0 +1,11 @@
+{
+  "title": "WireGuard",
+  "tooltip.none": "WireGuard: off",
+  "tooltip.active": "WireGuard: %1",
+  "empty": "No WireGuard connections",
+  "off": "Off",
+  "traffic": "↓ %1   ↑ %2",
+  "import": "Import .conf…",
+  "import.title": "Import a WireGuard config",
+  "import.failed": "The file chooser did not open"
+}
