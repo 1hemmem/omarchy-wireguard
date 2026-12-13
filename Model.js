@@ -134,10 +134,11 @@ function cidrInside(inner, outer) {
 }
 
 // `ip -j -4 route show scope link proto kernel` → [{ subnet, dev }], minus the tunnels' own devices.
+// null when the output isn't a JSON array (no routes prints "[]"): unknown, not "no networks".
 function parseLocalSubnets(json, skipDevices) {
   var routes
-  try { routes = JSON.parse(String(json || "[]")) } catch (e) { return [] }
-  if (!Array.isArray(routes)) return []
+  try { routes = JSON.parse(String(json || "")) } catch (e) { return null }
+  if (!Array.isArray(routes)) return null
   var out = []
   for (var i = 0; i < routes.length && out.length < MAX_LIST; i++) {
     var r = routes[i] || {}

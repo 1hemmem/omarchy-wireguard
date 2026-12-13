@@ -104,15 +104,17 @@ assert.deepEqual(ov(["0.0.0.0/0"]), [])                          // full tunnel:
 assert.deepEqual(ov(["10.9.0.0/24", "garbage", "fd00::/8"]), []) // unrelated / not IPv4
 assert.deepEqual(M.findOverlaps(["192.168.1.0/24"], lan)[0], { prefix: "192.168.1.0/24", subnet: "192.168.1.0/24", dev: "wlp1s0" })
 
-// local subnets: skips tunnel devices and bad rows, survives bad JSON
+// local subnets: skips tunnel devices and bad rows; bad output is unknown (null), not "none"
 assert.deepEqual(M.parseLocalSubnets(JSON.stringify([
   { dst: "192.168.1.0/24", dev: "wlp1s0" },
   { dst: "10.9.0.0/24", dev: "wg-home" },
   { dst: "nope", dev: "eth0" },
   { dst: "10.0.0.0/8", dev: "../x" },
 ]), ["wg-home"]), [{ subnet: "192.168.1.0/24", dev: "wlp1s0" }])
-assert.deepEqual(M.parseLocalSubnets("{oops", []), [])
-assert.deepEqual(M.parseLocalSubnets('{"a":1}', []), [])
+assert.equal(M.parseLocalSubnets("{oops", []), null)
+assert.equal(M.parseLocalSubnets('{"a":1}', []), null)
+assert.equal(M.parseLocalSubnets("", []), null)
+assert.deepEqual(M.parseLocalSubnets("[]\n", []), [])   // really no routes
 
 // rate
 assert.deepEqual(M.rate({ rx: 0, tx: 0, t: 0 }, { rx: 2048, tx: 1024, t: 2000 }), { rx: 1024, tx: 512 })

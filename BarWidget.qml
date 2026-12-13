@@ -232,7 +232,11 @@ BarWidget {
     start(proc, argv)
   }
 
-  function refresh() { start(listProc, ["nmcli", "-t", "-f", "NAME,UUID,TYPE,DEVICE,ACTIVE", "connection", "show"]) }
+  // A refresh starting makes the last results stale: Auto Start waits until this one fully succeeds.
+  function refresh() {
+    _detailsFresh = _routesFresh = false
+    start(listProc, ["nmcli", "-t", "-f", "NAME,UUID,TYPE,DEVICE,ACTIVE", "connection", "show"])
+  }
 
   function refreshDetails() {
     var argv = ["nmcli", "-t", "-f", "connection.uuid,connection.autoconnect,ipv4.addresses,ipv4.dns,ipv4.dns-search,wireguard.mtu,wireguard.peers", "connection", "show"]
@@ -584,8 +588,9 @@ BarWidget {
     property var again: null
     stdout: StdioCollector { id: routeOut }
     onExited: function(code) {
-      if (code === 0) {
-        root.localSubnets = Model.parseLocalSubnets(routeOut.text, root.tunnels.map(function(t) { return t.device }).filter(Boolean))
+      var subnets = code === 0 ? Model.parseLocalSubnets(routeOut.text, root.tunnels.map(function(t) { return t.device }).filter(Boolean)) : null
+      if (subnets) {   // unreadable output keeps the old list on screen but never counts as fresh
+        root.localSubnets = subnets
         root._routesFresh = routeProc.again === null
       }
       root.lookupsDone()
