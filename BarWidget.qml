@@ -59,6 +59,163 @@ BarWidget {
 
   function close() { popupOpen = false }
 
+  // Hotkey summon, like the native panels: `omarchy-shell shell toggle hemmem.wireguard` calls these.
+  readonly property bool opened: popupOpen
+  function open() {
+    popupOpen = true
+    cursorActive = true
+    cursorKey = tunnels.length > 0 ? "t:" + tunnels[0].uuid : "add"
+  }
+
+  // ---- Keyboard: the native panels' keys (j/k, h/l, arrows, Enter, Space, x, Tab, Esc) ----
+  // Every stop registers under a key ("t:<uuid>", "dns.servers:<uuid>", …); navRows() orders them as they
+  // appear and keeps only the visible, enabled ones, so the cursor always follows what's on screen.
+  property bool cursorActive: false
+  property string cursorKey: ""
+  property var focusOwner: null     // a text field that has the keys right now
+  property bool dropdownOpen: false
+  property bool _viaReturn: false
+  property var navItems: ({})
+  property var tabs: ({})           // uuid -> open tab; kept here so a refresh doesn't reset it
+  readonly property var tabNames: ["overview", "auto", "dns", "routes"]
+
+  function reg(key, item) { if (key) navItems[key] = item }
+  function unreg(key, item) { if (navItems[key] === item) delete navItems[key] }
+  function cursorOn(key) { return cursorActive && cursorKey === key }
+  function kindOf(key) { var i = key.indexOf(":"); return i < 0 ? key : key.slice(0, i) }
+  function uuidOf(key) { var i = key.indexOf(":"); return i < 0 ? "" : key.slice(i + 1, i + 37) }
+  function chipName(key) { return key.slice(key.indexOf(":") + 38) }
+  function tabOf(uuid) { return tabs[uuid] || "overview" }
+  function setTab(uuid, t) { var m = Object.assign({}, tabs); m[uuid] = t; tabs = m }
+  function tunnelOf(uuid) { return tunnels.filter(function(t) { return t.uuid === uuid })[0] }
+
+  function noteFocus(item, has) {
+    if (has) focusOwner = item
+    else if (focusOwner === item) focusOwner = null
+  }
+  function noteDropdown(key, isOpen) {
+    dropdownOpen = isOpen
+    if (!isOpen) releaseKeys(key)
+  }
+  // Give the keys back to the panel, with the cursor on the field or dropdown you just left.
+  function releaseKeys(key) {
+    focusOwner = null
+    if (key) { cursorActive = true; cursorKey = key }
+    keyCatcher.forceActiveFocus()
+  }
+  // A field that got hidden (paste box closed, other tab) must not keep the keys.
+  function dropHiddenFocus() { if (focusOwner && !focusOwner.visible) releaseKeys("") }
+  onPasteOpenChanged: Qt.callLater(dropHiddenFocus)
+  onExpandedUuidChanged: Qt.callLater(dropHiddenFocus)
+  onTabsChanged: Qt.callLater(dropHiddenFocus)
+
+  function navRows() {
+    var rows = [["add"]]
+    if (pasteOpen) rows.push(["paste.name"], ["paste.area"], ["paste.import", "paste.cancel", "paste.add"])
+    for (var i = 0; i < tunnels.length; i++) {
+      var u = tunnels[i].uuid
+      rows.push(["t:" + u])
+      if (expandedUuid !== u) continue
+      rows.push(["del.cancel:" + u, "del.yes:" + u])
+      rows.push(tabNames.map(function(t) { return "tab." + t + ":" + u }))
+      rows.push(["auto.mode:" + u])
+      var r = rules[u]
+      if (r && r.networks.length > 0) rows.push(r.networks.map(function(n) { return "chip:" + u + ":" + n }))
+      rows.push(["auto.add:" + u], ["dns.servers:" + u], ["dns.usefor:" + u], ["dns.domains:" + u], ["routes.all:" + u], ["routes.field:" + u])
+    }
+    return rows.map(function(row) {
+      return row.filter(function(k) { var it = navItems[k]; return !!it && it.visible && it.enabled })
+    }).filter(function(row) { return row.length > 0 })
+  }
+
+  function setCursor(key) {
+    cursorActive = true
+    cursorKey = key
+    if (kindOf(key).indexOf("tab.") === 0) setTab(uuidOf(key), kindOf(key).slice(4))
+    Qt.callLater(scrollToCursor)
+  }
+
+  function scrollToCursor() {
+    var it = navItems[cursorKey]
+    if (!it || !it.visible) return
+    var y = it.mapToItem(column, 0, 0).y, pad = Style.space(8)
+    var maxY = Math.max(0, flick.contentHeight - flick.height)
+    if (y - pad < flick.contentY) flick.contentY = Math.max(0, y - pad)
+    else if (y + it.height + pad > flick.contentY + flick.height) flick.contentY = Math.min(maxY, y + it.height + pad - flick.height)
+  }
+
+  function moveCursor(dx, dy) {
+    var rows = navRows()
+    if (rows.length === 0) return
+    var r = -1, c = 0
+    for (var i = 0; i < rows.length && r < 0; i++) {
+      var j = rows[i].indexOf(cursorKey)
+      if (j >= 0) { r = i; c = j }
+    }
+    if (!cursorActive || r < 0) { setCursor(r < 0 ? rows[0][0] : cursorKey); return }   // first key shows the cursor
+    if (dy !== 0) {
+      var nr = Math.max(0, Math.min(rows.length - 1, r + dy))
+      setCursor(rows[nr][Math.min(c, rows[nr].length - 1)])
+      return
+    }
+    if (kindOf(cursorKey) === "t") {   // l opens a tunnel, h closes it
+      var u = uuidOf(cursorKey)
+      if (dx > 0) expandedUuid = u
+      else if (expandedUuid === u) expandedUuid = ""
+      return
+    }
+    var nc = c + dx
+    if (nc >= 0 && nc < rows[r].length) setCursor(rows[r][nc])
+  }
+
+  // Enter opens / activates; Space switches a tunnel. Fields and dropdowns take the keys until Enter or Esc.
+  function activateCursor() {
+    if (!cursorActive) { moveCursor(0, 0); return }
+    var k = cursorKey, kind = kindOf(k), u = uuidOf(k), it = navItems[k]
+    if (!it || !it.visible || !it.enabled) return
+    if (kind === "add") pasteOpen = !pasteOpen
+    else if (kind === "t") {
+      if (_viaReturn) expandedUuid = expandedUuid === u ? "" : u
+      else toggle(tunnelOf(u))
+    }
+    else if (kind === "chip") removeNetwork(u, chipName(k))
+    else if (kind === "routes.all") it.toggled()
+    else if (kind === "auto.mode" || kind === "auto.add" || kind === "dns.usefor") { it.forceActiveFocus(); it.open() }
+    else if (kind === "paste.name" || kind === "paste.area" || kind === "dns.servers" || kind === "dns.domains" || kind === "routes.field") it.forceActiveFocus()
+    else if (kind.indexOf("tab.") === 0) setTab(u, kind.slice(4))
+    else if (typeof it.clicked === "function") it.clicked()
+  }
+
+  function deleteAtCursor() {
+    if (!cursorActive) return
+    var k = cursorKey, u = uuidOf(k)
+    if (kindOf(k) === "chip") { removeNetwork(u, chipName(k)); return }
+    if (!u || actionBusy) return
+    expandedUuid = u
+    confirmDeleteUuid = u
+    Qt.callLater(function() { root.setCursor("del.cancel:" + u) })
+  }
+
+  function cycleTab(dir) {
+    var u = expandedUuid
+    if (!u) return
+    var i = tabNames.indexOf(tabOf(u))
+    setCursor("tab." + tabNames[(i + dir + tabNames.length) % tabNames.length] + ":" + u)
+  }
+
+  function escapeKey() {
+    if (confirmDeleteUuid !== "") { var u = confirmDeleteUuid; confirmDeleteUuid = ""; setCursor("t:" + u) }
+    else if (pasteOpen) { pasteOpen = false; setCursor("add") }
+    else close()
+  }
+
+  function letterKey(t) {
+    var tn = tunnelOf(uuidOf(cursorKey))
+    if (t === "r" && tn && tn.active) runAction("reconnect", [upArgv(tn.uuid)], tn.uuid)
+    else if (t === "a" || t === "+") { pasteOpen = true }
+    else if (t === "i") pickFile()
+  }
+
   // Start a Process, or queue one more run if it's busy, so the last change is never missed.
   function start(proc, argv) {
     if (proc.running) { proc.again = argv; return }
@@ -317,7 +474,7 @@ BarWidget {
 
   onPopupOpenChanged: {
     if (popupOpen) refresh()
-    else { pasteOpen = false; confirmDeleteUuid = "" }
+    else { pasteOpen = false; confirmDeleteUuid = ""; cursorActive = false; cursorKey = ""; focusOwner = null }
   }
   Component.onCompleted: refresh()
 
@@ -370,7 +527,7 @@ BarWidget {
         }
         root._prevActive = now
         root.upSince = since
-        root.tunnels = list
+        if (JSON.stringify(list) !== JSON.stringify(root.tunnels)) root.tunnels = list   // unchanged: keep the rows alive
         root.networks = Model.parseActiveNetworks(listOut.text)
         root.savedNetworks = Model.parseSavedNetworks(listOut.text)
         root._loaded = true
@@ -568,7 +725,7 @@ BarWidget {
   // KeyboardPanel, not PopupCard: an xdg-popup never gets keyboard focus, and pasting needs it.
   KeyboardPanel {
     id: popup
-    focusTarget: column
+    focusTarget: keyCatcher
     anchorItem: root
     bar: root.bar
     owner: root
@@ -576,7 +733,20 @@ BarWidget {
     contentWidth: popup.fittedContentWidth(Style.space(360))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
+    PanelKeyCatcher {
+      id: keyCatcher
+      anchors.fill: parent
+      blocked: root.focusOwner !== null || root.dropdownOpen
+      onMoveRequested: function(dx, dy) { root.moveCursor(dx, dy) }
+      onReturnRequested: root._viaReturn = true
+      onActivateRequested: function(mods) { root.activateCursor(); root._viaReturn = false }
+      onCloseRequested: root.escapeKey()
+      onDeleteRequested: root.deleteAtCursor()
+      onTabRequested: function(dir) { root.cycleTab(dir) }
+      onTextKey: function(t, mods) { if (mods === Qt.NoModifier || mods === Qt.ShiftModifier) root.letterKey(t) }
+
     Flickable {
+      id: flick
       anchors.fill: parent
       contentWidth: width
       contentHeight: column.implicitHeight
@@ -588,7 +758,6 @@ BarWidget {
         id: column
         width: parent.width
         spacing: Style.space(12)
-        Keys.onEscapePressed: root.close()
 
         PanelHero {
           width: parent.width
@@ -612,6 +781,9 @@ BarWidget {
               fontFamily: Style.font.family
               fontSize: Style.font.iconLarge
               enabled: !root.actionBusy
+              hasCursor: root.cursorOn("add")
+              Component.onCompleted: root.reg("add", this)
+              Component.onDestruction: root.unreg("add", this)
               onClicked: root.pasteOpen = !root.pasteOpen
             }
           }
@@ -674,6 +846,7 @@ BarWidget {
         }
       }
     }
+    }
   }
 
   // ---- Components ----
@@ -704,6 +877,12 @@ BarWidget {
       foreground: root.fg
       placeholderText: strings.t("paste.name")
       maximumLength: 15
+      hasCursor: root.cursorOn("paste.name")
+      Component.onCompleted: root.reg("paste.name", this)
+      Component.onDestruction: root.unreg("paste.name", this)
+      onActiveFocusChanged: root.noteFocus(this, activeFocus)
+      onAccepted: area.forceActiveFocus()
+      Keys.onEscapePressed: root.releaseKeys("paste.name")
     }
 
     QQC.ScrollView {
@@ -718,7 +897,23 @@ BarWidget {
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
         wrapMode: TextEdit.WrapAnywhere
-        background: Rectangle { color: "transparent"; radius: Style.cornerRadius; border.width: 1; border.color: Qt.darker(root.fg, 2.2) }
+        background: Rectangle {
+          color: "transparent"
+          radius: Style.cornerRadius
+          border.width: 1
+          border.color: area.activeFocus || root.cursorOn("paste.area") ? Commons.Color.accent : Qt.darker(root.fg, 2.2)
+        }
+        Component.onCompleted: root.reg("paste.area", this)
+        Component.onDestruction: root.unreg("paste.area", this)
+        onActiveFocusChanged: root.noteFocus(this, activeFocus)
+        // Esc hands the keys back; Ctrl+Enter adds (plain Enter is a new line).
+        Keys.onPressed: function(event) {
+          if (event.key === Qt.Key_Escape) { root.releaseKeys("paste.area"); event.accepted = true }
+          else if ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (event.modifiers & Qt.ControlModifier)) {
+            if (pb.conf.ok && pb.nameOk) root.addPasted(nameField.text, area.text)
+            event.accepted = true
+          }
+        }
       }
     }
 
@@ -743,6 +938,9 @@ BarWidget {
         text: "\u{F02FA}  " + strings.t("import")   // md-import
         foreground: root.fg
         enabled: !root.actionBusy
+        hasCursor: root.cursorOn("paste.import")
+        Component.onCompleted: root.reg("paste.import", this)
+        Component.onDestruction: root.unreg("paste.import", this)
         onClicked: root.pickFile()
       }
       Item { Layout.fillWidth: true }
@@ -750,6 +948,9 @@ BarWidget {
         text: strings.t("cancel")
         foreground: root.fg
         bordered: true
+        hasCursor: root.cursorOn("paste.cancel")
+        Component.onCompleted: root.reg("paste.cancel", this)
+        Component.onDestruction: root.unreg("paste.cancel", this)
         onClicked: root.pasteOpen = false
       }
       Button {
@@ -757,6 +958,9 @@ BarWidget {
         foreground: root.fg
         bordered: true
         enabled: pb.conf.ok && pb.nameOk && !root.actionBusy
+        hasCursor: root.cursorOn("paste.add")
+        Component.onCompleted: root.reg("paste.add", this)
+        Component.onDestruction: root.unreg("paste.add", this)
         onClicked: root.addPasted(nameField.text, area.text)
       }
     }
@@ -772,7 +976,8 @@ BarWidget {
     readonly property var rule: root.rules[tunnel.uuid] || ({ mode: "none", networks: [] })
     readonly property string mode: root.connectMode(tunnel.uuid)
     readonly property bool routeAll: !!info && info.allowedIps.indexOf("0.0.0.0/0") >= 0
-    property string tab: "overview"
+    readonly property string tab: root.tabOf(tunnel.uuid)
+    readonly property string u: tunnel.uuid
     property string dnsModeEdit: ""   // the DNS choice while its domains aren't saved yet
     readonly property string dnsModeShown: dnsModeEdit !== "" ? dnsModeEdit : root.dnsMode(info)
     // Where the name starts, so details line up under it.
@@ -785,8 +990,10 @@ BarWidget {
       width: parent.width
       implicitHeight: content.implicitHeight + Style.spacing.rowPaddingX
       foreground: root.fg
-      hasCursor: root.hoverUuid === tr.tunnel.uuid
+      hasCursor: root.hoverUuid === tr.tunnel.uuid || root.cursorOn("t:" + tr.u)
       current: tr.expanded
+      Component.onCompleted: root.reg("t:" + tr.u, this)
+      Component.onDestruction: root.unreg("t:" + tr.u, this)
 
       MouseArea {
         anchors.fill: parent
@@ -917,7 +1124,10 @@ BarWidget {
           foreground: root.fg
           bordered: true
           fontSize: Style.font.caption
-          onClicked: root.confirmDeleteUuid = ""
+          hasCursor: root.cursorOn("del.cancel:" + tr.u)
+          Component.onCompleted: root.reg("del.cancel:" + tr.u, this)
+          Component.onDestruction: root.unreg("del.cancel:" + tr.u, this)
+          onClicked: { root.confirmDeleteUuid = ""; if (root.cursorActive) root.setCursor("t:" + tr.u) }
         }
         Button {
           text: strings.t("delete")
@@ -925,6 +1135,9 @@ BarWidget {
           bordered: true
           fontSize: Style.font.caption
           enabled: !root.actionBusy
+          hasCursor: root.cursorOn("del.yes:" + tr.u)
+          Component.onCompleted: root.reg("del.yes:" + tr.u, this)
+          Component.onDestruction: root.unreg("del.yes:" + tr.u, this)
           onClicked: root.runAction("delete", [["nmcli", "connection", "delete", "uuid", tr.tunnel.uuid]], tr.tunnel.uuid)
         }
       }
@@ -939,7 +1152,11 @@ BarWidget {
         ]
         value: tr.tab
         foreground: root.fg
-        onChanged: function(v) { tr.tab = v }
+        cursorIndex: root.cursorActive && root.uuidOf(root.cursorKey) === tr.u && root.kindOf(root.cursorKey).indexOf("tab.") === 0
+          ? root.tabNames.indexOf(root.kindOf(root.cursorKey).slice(4)) : -1
+        onChanged: function(v) { root.setTab(tr.u, v) }
+        Component.onCompleted: { for (var i = 0; i < root.tabNames.length; i++) root.reg("tab." + root.tabNames[i] + ":" + tr.u, this) }
+        Component.onDestruction: { for (var i = 0; i < root.tabNames.length; i++) root.unreg("tab." + root.tabNames[i] + ":" + tr.u, this) }
       }
 
       // Overview: graph, counters, where it goes.
@@ -1006,6 +1223,10 @@ BarWidget {
             foreground: root.fg
             fontFamily: Style.font.family
             enabled: !root.actionBusy
+            hasCursor: root.cursorOn("auto.mode:" + tr.u)
+            Component.onCompleted: root.reg("auto.mode:" + tr.u, this)
+            Component.onDestruction: root.unreg("auto.mode:" + tr.u, this)
+            onPopupOpenChanged: root.noteDropdown("auto.mode:" + tr.u, popupOpen)
             onChanged: function(v) { if (v !== tr.mode) root.setConnectMode(tr.tunnel, v) }
           }
         }
@@ -1022,6 +1243,9 @@ BarWidget {
               foreground: root.fg
               bordered: true
               fontSize: Style.font.caption
+              hasCursor: root.cursorOn("chip:" + tr.u + ":" + modelData)
+              Component.onCompleted: root.reg("chip:" + tr.u + ":" + modelData, this)
+              Component.onDestruction: root.unreg("chip:" + tr.u + ":" + modelData, this)
               onClicked: root.removeNetwork(tr.tunnel.uuid, modelData)
             }
           }
@@ -1038,6 +1262,10 @@ BarWidget {
           options: root.savedNetworks.filter(function(n) { return tr.rule.networks.indexOf(n.name) < 0 }).map(function(n) {
             return { value: n.name, label: n.name, description: n.active ? strings.t("connect.current") : "" }
           })
+          hasCursor: root.cursorOn("auto.add:" + tr.u)
+          Component.onCompleted: root.reg("auto.add:" + tr.u, this)
+          Component.onDestruction: root.unreg("auto.add:" + tr.u, this)
+          onPopupOpenChanged: root.noteDropdown("auto.add:" + tr.u, popupOpen)
           onChanged: function(v) { root.addNetwork(tr.tunnel.uuid, v); value = "" }
         }
         Hint { text: strings.t("connect.hint." + tr.mode) }
@@ -1054,6 +1282,7 @@ BarWidget {
         Caption { text: strings.t("dns.label.servers") }
         InputField {
           id: dnsField
+          navKey: "dns.servers:" + tr.u
           Layout.fillWidth: true
           placeholderText: strings.t("dns.servers")
           source: tr.info ? tr.info.dns.join(", ") : ""
@@ -1071,14 +1300,19 @@ BarWidget {
           foreground: root.fg
           fontFamily: Style.font.family
           enabled: !root.actionBusy
+          hasCursor: root.cursorOn("dns.usefor:" + tr.u)
+          Component.onCompleted: root.reg("dns.usefor:" + tr.u, this)
+          Component.onDestruction: root.unreg("dns.usefor:" + tr.u, this)
+          onPopupOpenChanged: root.noteDropdown("dns.usefor:" + tr.u, popupOpen)
           onChanged: function(v) {
             if (v === "all") { tr.dnsModeEdit = ""; root.saveDns(tr.tunnel, dnsField.text, "all", "") }
-            else { tr.dnsModeEdit = "only"; domainsField.forceActiveFocus() }
+            else { tr.dnsModeEdit = "only"; Qt.callLater(function() { domainsField.forceActiveFocus() }) }
           }
         }
         Caption { visible: tr.dnsModeShown === "only"; text: strings.t("dns.label.domains") }
         InputField {
           id: domainsField
+          navKey: "dns.domains:" + tr.u
           visible: tr.dnsModeShown === "only"
           Layout.fillWidth: true
           placeholderText: strings.t("dns.domains")
@@ -1109,12 +1343,16 @@ BarWidget {
             checked: tr.routeAll
             busy: root.actionBusy
             foreground: root.fg
+            hasCursor: root.cursorOn("routes.all:" + tr.u)
+            Component.onCompleted: root.reg("routes.all:" + tr.u, this)
+            Component.onDestruction: root.unreg("routes.all:" + tr.u, this)
             onToggled: root.saveRoutes(tr.tunnel, !tr.routeAll, routesField.text)
           }
         }
         Caption { text: strings.t("routes.label") }
         InputField {
           id: routesField
+          navKey: "routes.field:" + tr.u
           enabled: !!tr.info && tr.info.peers === 1 && !root.actionBusy
           placeholderText: strings.t("routes.extra")
           source: tr.info ? tr.info.allowedIps.filter(function(r) { return r !== "0.0.0.0/0" && r !== "::/0" }).join(", ") : ""
@@ -1130,6 +1368,14 @@ BarWidget {
   component InputField: TextField {
     id: inf
     property string source: ""
+    property string navKey: ""
+    hasCursor: root.cursorOn(navKey)
+    Component.onCompleted: root.reg(navKey, this)
+    Component.onDestruction: root.unreg(navKey, this)
+    onActiveFocusChanged: root.noteFocus(this, activeFocus)
+    Keys.onReturnPressed: { inf.accepted(); root.releaseKeys(navKey) }
+    Keys.onEnterPressed: { inf.accepted(); root.releaseKeys(navKey) }
+    Keys.onEscapePressed: root.releaseKeys(navKey)   // the saved value comes back
     width: parent ? parent.width : 0
     foreground: root.fg
     font.pixelSize: Style.font.caption
