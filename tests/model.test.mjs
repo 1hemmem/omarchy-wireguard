@@ -152,6 +152,8 @@ const away = { mode: "away", networks: ["HomeWifi"] }
 assert.equal(M.onDemandAction(away, ["Cafe"], false, false), "up")
 assert.equal(M.onDemandAction(away, ["Cafe"], true, false), null)       // already on
 assert.equal(M.onDemandAction(away, ["Cafe"], false, true), null)       // would overlap: never
+assert.equal(M.onDemandAction(away, ["Cafe"], false, undefined), null)  // overlap not checked yet: wait
+assert.equal(M.onDemandAction(away, ["HomeWifi"], true, undefined), "down")  // going down needs no check
 assert.equal(M.onDemandAction(away, ["HomeWifi"], true, false), "down")   // home
 assert.equal(M.onDemandAction(away, ["HomeWifi"], false, false), null)
 assert.equal(M.onDemandAction(away, [], false, false), null)            // offline: leave it

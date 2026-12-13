@@ -41,6 +41,9 @@ BarWidget {
   property bool _loaded: false
   property bool _rulesLoaded: false
   property string _networkKey: "\u0000"   // never a real key, so the first look always applies rules
+  // Auto Start only decides on tunnel details + local routes from the same, latest refresh.
+  property bool _detailsFresh: false
+  property bool _routesFresh: false
   property var _prevActive: ({})    // uuid -> bool, to notice connects/disconnects
   property var _overlapNotified: ({})
 
@@ -234,9 +237,21 @@ BarWidget {
   function refreshDetails() {
     var argv = ["nmcli", "-t", "-f", "connection.uuid,connection.autoconnect,ipv4.addresses,ipv4.dns,ipv4.dns-search,wireguard.mtu,wireguard.peers", "connection", "show"]
     for (var i = 0; i < tunnels.length; i++) argv.push("uuid", tunnels[i].uuid)
+    _detailsFresh = _routesFresh = false
     if (tunnels.length > 0) start(detailsProc, argv)
-    else details = {}
+    else { details = {}; _detailsFresh = true }
     start(routeProc, ["ip", "-j", "-4", "route", "show", "scope", "link", "proto", "kernel"])
+  }
+
+  // Tunnel list, details and local routes all from the latest refresh, none still loading.
+  function inputsFresh() { return _detailsFresh && _routesFresh && !listProc.running }
+
+  // Called as each lookup lands; Auto Start waits until both are in.
+  function lookupsDone() {
+    computeOverlaps()
+    if (!inputsFresh()) return
+    applyOnDemand(false)
+    runAuto()
   }
 
   function computeOverlaps() {
@@ -347,25 +362,33 @@ BarWidget {
   // so switching a tunnel by hand sticks until you move.
   function applyOnDemand(force) {
     if (!_loaded || !_rulesLoaded || !isNotifier()) return
+    if (!force && !inputsFresh()) return   // lookupsDone() calls again once both are in
     var key = networks.slice().sort().join("\n")
     if (!force && key === _networkKey) return
     _networkKey = key
-    for (var i = 0; i < tunnels.length; i++) {
-      var t = tunnels[i]
-      var action = Model.onDemandAction(rules[t.uuid], networks, t.active, (overlaps[t.uuid] || []).length > 0)
-      if (action) queueAuto(["nmcli", "-w", "20", "connection", action, "uuid", t.uuid])
-    }
-  }
-
-  function queueAuto(argv) {
-    autoProc.queue = autoProc.queue.concat([argv])
+    // Queue tunnels, not commands: each one is decided only when it's its turn, on fresh state.
+    var queue = autoProc.queue.slice()
+    for (var i = 0; i < tunnels.length; i++)
+      if (rules[tunnels[i].uuid] && queue.indexOf(tunnels[i].uuid) < 0) queue.push(tunnels[i].uuid)
+    autoProc.queue = queue
     runAuto()
   }
+
   function runAuto() {
-    if (autoProc.running || autoProc.queue.length === 0) return
-    autoProc.command = autoProc.queue[0]
-    autoProc.queue = autoProc.queue.slice(1)
-    autoProc.running = true
+    // Waits for the refresh that follows the previous action, so "active" and overlaps are current.
+    if (autoProc.running || !inputsFresh()) return
+    while (autoProc.queue.length > 0) {
+      var uuid = autoProc.queue[0]
+      autoProc.queue = autoProc.queue.slice(1)
+      var t = tunnels.filter(function(x) { return x.uuid === uuid })[0]
+      if (!t) continue
+      var overlapping = details[uuid] ? (overlaps[uuid] || []).length > 0 : undefined   // unknown: don't start it
+      var action = Model.onDemandAction(rules[uuid], networks, t.active, overlapping)
+      if (!action) continue
+      autoProc.command = ["nmcli", "-w", "20", "connection", action, "uuid", uuid]
+      autoProc.running = true
+      return
+    }
   }
 
   // ---- Paste a config ----
@@ -549,7 +572,9 @@ BarWidget {
     property var again: null
     stdout: StdioCollector { id: detailsOut }
     onExited: function(code) {
-      if (code === 0) { root.details = Model.parseDetails(detailsOut.text); root.computeOverlaps() }
+      // A newer lookup queued behind this one means this result is already stale.
+      if (code === 0) { root.details = Model.parseDetails(detailsOut.text); root._detailsFresh = detailsProc.again === null }
+      root.lookupsDone()
       root.finish(detailsProc)
     }
   }
@@ -561,9 +586,9 @@ BarWidget {
     onExited: function(code) {
       if (code === 0) {
         root.localSubnets = Model.parseLocalSubnets(routeOut.text, root.tunnels.map(function(t) { return t.device }).filter(Boolean))
-        root.computeOverlaps()
-        root.applyOnDemand(false)
+        root._routesFresh = routeProc.again === null
       }
+      root.lookupsDone()
       root.finish(routeProc)
     }
   }
@@ -595,7 +620,7 @@ BarWidget {
     stderr: StdioCollector { id: autoErr }
     onExited: function(code) {
       if (code !== 0) root.fail(Model.shortError(autoErr.text))
-      root.runAuto()
+      root.refresh()   // the next queued tunnel is decided after this, on the new state
     }
   }
 

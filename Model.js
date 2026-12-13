@@ -210,12 +210,13 @@ function parseSavedNetworks(text) {
 }
 
 // What a tunnel's "away from" rule wants now: "up", "down" or null (leave it).
-// rule = { mode: "away", networks: [names] }. Never brings up a tunnel that would overlap the local network.
+// rule = { mode: "away", networks: [names] }. Never brings up a tunnel that would overlap the local network;
+// overlapping must be exactly false to go up (undefined = not checked yet, so wait).
 function onDemandAction(rule, networks, active, overlapping) {
   if (!rule || rule.mode !== "away" || !networks || networks.length === 0) return null
   var home = networks.some(function(n) { return (rule.networks || []).indexOf(n) >= 0 })
   if (home) return active ? "down" : null
-  return !active && !overlapping ? "up" : null
+  return !active && overlapping === false ? "up" : null
 }
 
 // Rules file content → { uuid: { mode, networks[] } }, dropping anything malformed.
