@@ -68,13 +68,16 @@ function formatBytes(n) {
 }
 
 var MAX_LIST = 64
+// A peer's public key at the start of each peer in a wireguard.peers value.
+var PEER_KEY_RE = /(?:^|,\s*)[A-Za-z0-9+\/]{43}=/g
 
 function splitList(s) {
   return String(s || "").split(/[,;\s]+/).filter(Boolean).slice(0, MAX_LIST)
 }
 
-// `nmcli -t -f connection.uuid,connection.autoconnect,ipv4.addresses,wireguard.peers connection show uuid A uuid B`
-// → { uuid: { autoconnect, addresses[], allowedIps[], endpoints[] } }. A block starts at each connection.uuid line.
+// `nmcli -t -f connection.uuid,connection.autoconnect,ipv4.addresses,ipv4.dns,ipv4.dns-search,wireguard.mtu,wireguard.peers
+//  connection show uuid A uuid B` → { uuid: { autoconnect, addresses[], allowedIps[], endpoints[], dns[], dnsSearch[], mtu, peers } }.
+// A block starts at each connection.uuid line.
 function parseDetails(text) {
   var out = {}, cur = null
   var lines = String(text || "").split("\n")
@@ -83,14 +86,21 @@ function parseDetails(text) {
     if (at < 0) continue
     var key = lines[i].slice(0, at), value = lines[i].slice(at + 1).replace(/\\(.)/g, "$1")
     if (key === "connection.uuid") {
-      cur = UUID_RE.test(value) ? (out[value] = { autoconnect: false, addresses: [], allowedIps: [], endpoints: [] }) : null
+      cur = UUID_RE.test(value) ? (out[value] = { autoconnect: false, addresses: [], allowedIps: [], endpoints: [], dns: [], dnsSearch: [], mtu: 0, peers: 0 }) : null
     } else if (!cur) {
       continue
     } else if (key === "connection.autoconnect") {
       cur.autoconnect = value === "yes"
     } else if (key === "ipv4.addresses") {
       cur.addresses = splitList(value)
+    } else if (key === "ipv4.dns") {
+      cur.dns = splitList(value)
+    } else if (key === "ipv4.dns-search") {
+      cur.dnsSearch = splitList(value)
+    } else if (key === "wireguard.mtu") {
+      cur.mtu = Number(value) || 0
     } else if (key === "wireguard.peers") {
+      cur.peers = (value.match(PEER_KEY_RE) || []).length
       var m, re = /(allowed-ips|endpoint)=([^\s,]+)/g
       while ((m = re.exec(value)) !== null) {
         if (m[1] === "endpoint") cur.endpoints.push(m[2].slice(0, 255))
@@ -170,4 +180,138 @@ function shortError(text) {
   var lines = String(text || "").split("\n").map(function(s) { return s.trim() }).filter(Boolean)
   var line = lines.length ? lines[lines.length - 1] : ""
   return line.replace(/^Error:\s*/, "").slice(0, 200)
+}
+
+// Active Wi-Fi / ethernet profile names from the same `connection show` output: "where am I".
+function parseActiveNetworks(text) {
+  var out = []
+  var lines = String(text || "").split("\n")
+  for (var i = 0; i < lines.length && out.length < MAX_LIST; i++) {
+    var f = splitTerse(lines[i])
+    if (f.length !== 5 || f[4] !== "yes" || (f[2] !== "802-11-wireless" && f[2] !== "802-3-ethernet")) continue
+    out.push(f[0].slice(0, MAX_NAME))
+  }
+  return out
+}
+
+// Every saved Wi-Fi / ethernet profile, for the "away from" picker: [{ name, active }], current first, then A-Z.
+function parseSavedNetworks(text) {
+  var byName = {}
+  var lines = String(text || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var f = splitTerse(lines[i])
+    if (f.length !== 5 || (f[2] !== "802-11-wireless" && f[2] !== "802-3-ethernet") || f[0] === "") continue
+    var name = f[0].slice(0, MAX_NAME)
+    byName[name] = byName[name] || f[4] === "yes"
+  }
+  return Object.keys(byName).map(function(n) { return { name: n, active: byName[n] } }).sort(function(a, b) {
+    return a.active !== b.active ? (a.active ? -1 : 1) : a.name.localeCompare(b.name)
+  }).slice(0, 200)
+}
+
+// What a tunnel's "away from" rule wants now: "up", "down" or null (leave it).
+// rule = { mode: "away", networks: [names] }. Never brings up a tunnel that would overlap the local network.
+function onDemandAction(rule, networks, active, overlapping) {
+  if (!rule || rule.mode !== "away" || !networks || networks.length === 0) return null
+  var home = networks.some(function(n) { return (rule.networks || []).indexOf(n) >= 0 })
+  if (home) return active ? "down" : null
+  return !active && !overlapping ? "up" : null
+}
+
+// Rules file content → { uuid: { mode, networks[] } }, dropping anything malformed.
+function parseRules(text) {
+  var raw
+  try { raw = JSON.parse(String(text || "{}")) } catch (e) { return {} }
+  var out = {}
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out
+  for (var uuid in raw) {
+    var r = raw[uuid]
+    if (!UUID_RE.test(uuid) || !r || (r.mode !== "away" && r.mode !== "none")) continue
+    var nets = Array.isArray(r.networks) ? r.networks.filter(function(n) { return typeof n === "string" && n !== "" }) : []
+    out[uuid] = { mode: r.mode, networks: nets.map(function(n) { return n.slice(0, MAX_NAME) }).slice(0, MAX_LIST) }
+  }
+  return out
+}
+
+var MAX_CONF = 16384
+
+// A pasted wg-quick .conf → a preview. Keys are never returned, only whether they're there.
+function parseConf(text) {
+  var out = { ok: false, error: "", addresses: [], dns: [], endpoints: [], allowedIps: [], peers: 0 }
+  var s = String(text || "")
+  if (s.trim() === "") return out
+  if (s.length > MAX_CONF) { out.error = "too-long"; return out }
+  var section = "", hasPrivate = false, peerKeys = 0
+  var lines = s.split(/\r?\n/)
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].replace(/#.*/, "").trim()
+    if (line === "") continue
+    var sec = /^\[(\w+)\]$/.exec(line)
+    if (sec) {
+      section = sec[1].toLowerCase()
+      if (section === "peer") out.peers++
+      continue
+    }
+    var at = line.indexOf("=")
+    if (at < 0) continue
+    var key = line.slice(0, at).trim().toLowerCase(), value = line.slice(at + 1).trim()
+    if (section === "interface") {
+      if (key === "privatekey") hasPrivate = value !== ""
+      else if (key === "address") out.addresses = out.addresses.concat(splitList(value))
+      else if (key === "dns") out.dns = out.dns.concat(splitList(value))
+    } else if (section === "peer") {
+      if (key === "publickey" && value !== "") peerKeys++
+      else if (key === "endpoint") out.endpoints.push(value.slice(0, 255))
+      else if (key === "allowedips") out.allowedIps = out.allowedIps.concat(splitList(value))
+    }
+  }
+  out.addresses = out.addresses.slice(0, MAX_LIST)
+  out.dns = out.dns.slice(0, MAX_LIST)
+  out.allowedIps = out.allowedIps.slice(0, MAX_LIST)
+  out.endpoints = out.endpoints.slice(0, MAX_LIST)
+  if (!hasPrivate) out.error = "no-private-key"
+  else if (out.peers === 0 || peerKeys < out.peers) out.error = "no-peer"
+  else out.ok = true
+  return out
+}
+
+function validIpv4(s) { return /^\d{1,3}(\.\d{1,3}){3}$/.test(String(s)) && parseCidr(s) !== null }
+function validDomain(s) {
+  s = String(s)
+  return s.length <= 253 && s.split(".").every(function(l) { return l.length <= 63 && /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/.test(l) })
+}
+// IPv4 checked properly; IPv6 only by shape (we don't do IPv6 math), so existing v6 routes survive an edit.
+function validRoute(s) {
+  s = String(s)
+  return parseCidr(s) !== null && s.indexOf("/") > 0 || /^[0-9A-Fa-f:]+:[0-9A-Fa-f:]*\/\d{1,3}$/.test(s)
+}
+
+// "a, b c" → list if every item passes `check`, else null.
+function parseInputList(text, check) {
+  var items = splitList(text)
+  for (var i = 0; i < items.length; i++) if (!check(items[i])) return null
+  return items
+}
+
+// One peer from `nmcli -s -g wireguard.peers` (":" escaped as "\:") → the line to `set` with allowed-ips replaced.
+// Everything else (endpoint, keepalive, preshared key) is kept as-is. null when there isn't exactly one peer.
+function setAllowedIps(peersLine, routes) {
+  var line = String(peersLine || "").trim().replace(/\\(.)/g, "$1")
+  if ((line.match(PEER_KEY_RE) || []).length !== 1 || line.indexOf(",") >= 0) return null
+  var parts = line.split(/\s+/).filter(function(p) { return p.indexOf("allowed-ips=") !== 0 })
+  if (routes.length > 0) parts.splice(1, 0, "allowed-ips=" + routes.join(";"))
+  return parts.join(" ")
+}
+
+// Last `n` values with `v` appended, padded with zeros on the left.
+function pushHistory(list, v, n) {
+  var out = (list || []).concat([v]).slice(-n)
+  while (out.length < n) out.unshift(0)
+  return out
+}
+
+// Milliseconds → { h, m, s } for the caller to format.
+function splitDuration(ms) {
+  var t = Math.max(0, Math.floor((Number(ms) || 0) / 1000))
+  return { h: Math.floor(t / 3600), m: Math.floor(t / 60) % 60, s: t % 60 }
 }

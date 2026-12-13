@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls as QQC
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -7,8 +8,9 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// WireGuard tunnels known to NetworkManager: on/off, traffic, overlap warning, import.
-// Everything goes through nmcli as the user (no root), always as argv arrays.
+// WireGuard tunnels known to NetworkManager: on/off, traffic, overlap warning, paste/import,
+// connect-when-away, DNS and routes. Everything goes through nmcli as the user (no root), always as
+// argv arrays; secrets (pasted configs, preshared keys) only ever travel over stdin.
 BarWidget {
   id: root
   moduleName: "hemmem.wireguard"
@@ -16,31 +18,44 @@ BarWidget {
   implicitHeight: button.implicitHeight
 
   property var tunnels: []
-  property var details: ({})        // uuid -> { autoconnect, addresses, allowedIps, endpoints }
+  property var networks: []         // active Wi-Fi / ethernet profile names: "where am I"
+  property var savedNetworks: []    // every saved Wi-Fi / ethernet profile: [{ name, active }]
+  property var details: ({})        // uuid -> Model.parseDetails entry
   property var localSubnets: []     // [{ subnet, dev }] of the networks you're on
   property var overlaps: ({})       // uuid -> [{ prefix, subnet, dev }]
+  property var rules: ({})          // uuid -> { mode: "away"|"none", networks: [] }
   property var samples: ({})        // device -> { rx, tx, t }
   property var speeds: ({})         // device -> { rx, tx } bytes/s
+  property var history: ({})        // device -> { rx: [60], tx: [60] } bytes/s, one per second
+  property var rxAt: ({})           // device -> ms when rx last went up
+  property var upSince: ({})        // uuid -> ms when we saw it connect
+  property real now: Date.now()
   property string expandedUuid: ""
   property string busyUuid: ""      // tunnel whose switch waits on nmcli
+  property string confirmDeleteUuid: ""
   property string lastError: ""
   property bool popupOpen: false
+  property bool pasteOpen: false
+  property string hoverUuid: ""     // the one row drawn highlighted
 
   property bool _loaded: false
+  property bool _rulesLoaded: false
+  property string _networkKey: "\u0000"   // never a real key, so the first look always applies rules
   property var _prevActive: ({})    // uuid -> bool, to notice connects/disconnects
   property var _overlapNotified: ({})
 
+  readonly property int historyLength: 60
   readonly property string primaryName: String(setting("primaryConnection", ""))
   readonly property string notifyMode: String(setting("notifications", "All"))
   readonly property var activeTunnels: tunnels.filter(function(t) { return t.active })
   readonly property bool anyActive: activeTunnels.length > 0
   readonly property bool activeOverlap: activeTunnels.some(function(t) { return (root.overlaps[t.uuid] || []).length > 0 })
-  readonly property bool actionBusy: actionProc.running || pickProc.running
+  readonly property bool actionBusy: actionProc.running || pickProc.running || pasteProc.running || peersProc.running || editProc.running
   readonly property color barForeground: bar ? bar.barForeground : Commons.Color.foreground
   // Card colors, as the Tailscale panel derives them.
   readonly property color fg: Commons.Color.popups.text
   readonly property color dim: Qt.darker(fg, 1.55)
-  property string hoverUuid: ""     // the one row drawn highlighted
+  readonly property string rulesPath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/hemmem.wireguard/rules.json"
 
   function close() { popupOpen = false }
 
@@ -60,7 +75,7 @@ BarWidget {
   function refresh() { start(listProc, ["nmcli", "-t", "-f", "NAME,UUID,TYPE,DEVICE,ACTIVE", "connection", "show"]) }
 
   function refreshDetails() {
-    var argv = ["nmcli", "-t", "-f", "connection.uuid,connection.autoconnect,ipv4.addresses,wireguard.peers", "connection", "show"]
+    var argv = ["nmcli", "-t", "-f", "connection.uuid,connection.autoconnect,ipv4.addresses,ipv4.dns,ipv4.dns-search,wireguard.mtu,wireguard.peers", "connection", "show"]
     for (var i = 0; i < tunnels.length; i++) argv.push("uuid", tunnels[i].uuid)
     if (tunnels.length > 0) start(detailsProc, argv)
     else details = {}
@@ -86,7 +101,7 @@ BarWidget {
     _overlapNotified = seen   // a cleared overlap can warn again if it comes back
   }
 
-  // Only one bar instance speaks, or every monitor would repeat each notification.
+  // Only one bar instance speaks (and acts on rules), or every monitor would repeat it.
   function isNotifier() {
     if (!bar || typeof bar.moduleWidgets !== "function") return true
     var items = bar.moduleWidgets(moduleName)
@@ -100,21 +115,26 @@ BarWidget {
     Quickshell.execDetached(argv)
   }
 
-  function runAction(kind, argv, uuid) {
-    if (actionBusy) return
+  function fail(message) {
+    lastError = message
+    notify(true, "normal", strings.t("notify.failed"), message)
+  }
+
+  // Runs argv steps one after another; stops at the first failure.
+  function runAction(kind, steps, uuid) {
+    if (actionBusy || steps.length === 0) return
     lastError = ""
     busyUuid = uuid || ""
     actionProc.kind = kind
-    actionProc.command = argv
+    actionProc.steps = steps.slice(1)
+    actionProc.command = steps[0]
     actionProc.running = true
   }
 
-  function toggle(t) {
-    if (t) runAction("toggle", ["nmcli", "-w", "20", "connection", t.active ? "down" : "up", "uuid", t.uuid], t.uuid)
-  }
+  function upArgv(uuid) { return ["nmcli", "-w", "20", "connection", "up", "uuid", uuid] }
 
-  function setAutoconnect(uuid, on) {
-    runAction("autoconnect", ["nmcli", "connection", "modify", "uuid", uuid, "connection.autoconnect", on ? "yes" : "no"], "")
+  function toggle(t) {
+    if (t) runAction("toggle", [["nmcli", "-w", "20", "connection", t.active ? "down" : "up", "uuid", t.uuid]], t.uuid)
   }
 
   function pickFile() {
@@ -125,6 +145,129 @@ BarWidget {
     pickProc.running = true
   }
 
+  // ---- Connect automatically: Off (NM autoconnect no), Always (yes), Away from… (no + our rule) ----
+
+  function connectMode(uuid) {
+    var r = rules[uuid], d = details[uuid]
+    return r && r.mode === "away" ? "away" : d && d.autoconnect ? "always" : "off"
+  }
+
+  function saveRules(map) {
+    rules = map
+    rulesFile.setText(JSON.stringify(map, null, 2) + "\n")
+  }
+
+  function setRule(uuid, mode, nets) {
+    var map = Object.assign({}, rules)
+    map[uuid] = { mode: mode, networks: nets }
+    saveRules(map)
+  }
+
+  function setConnectMode(t, mode) {
+    var nets = rules[t.uuid] ? rules[t.uuid].networks : []
+    setRule(t.uuid, mode === "away" ? "away" : "none", nets)
+    var wantAuto = mode === "always"
+    if (!details[t.uuid] || details[t.uuid].autoconnect !== wantAuto)
+      runAction("autoconnect", [["nmcli", "connection", "modify", "uuid", t.uuid, "connection.autoconnect", wantAuto ? "yes" : "no"]], "")
+    applyOnDemand(true)
+  }
+
+  function addNetwork(uuid, name) {
+    var r = rules[uuid] || { mode: "away", networks: [] }
+    if (name === "" || r.networks.indexOf(name) >= 0) return
+    setRule(uuid, r.mode, r.networks.concat([name]))
+    applyOnDemand(true)
+  }
+
+  function removeNetwork(uuid, name) {
+    var r = rules[uuid]
+    if (!r) return
+    setRule(uuid, r.mode, r.networks.filter(function(n) { return n !== name }))
+    applyOnDemand(true)
+  }
+
+  // Acts when the set of networks you're on changes (or a rule does), never in between,
+  // so switching a tunnel by hand sticks until you move.
+  function applyOnDemand(force) {
+    if (!_loaded || !_rulesLoaded || !isNotifier()) return
+    var key = networks.slice().sort().join("\n")
+    if (!force && key === _networkKey) return
+    _networkKey = key
+    for (var i = 0; i < tunnels.length; i++) {
+      var t = tunnels[i]
+      var action = Model.onDemandAction(rules[t.uuid], networks, t.active, (overlaps[t.uuid] || []).length > 0)
+      if (action) queueAuto(["nmcli", "-w", "20", "connection", action, "uuid", t.uuid])
+    }
+  }
+
+  function queueAuto(argv) {
+    autoProc.queue = autoProc.queue.concat([argv])
+    runAuto()
+  }
+  function runAuto() {
+    if (autoProc.running || autoProc.queue.length === 0) return
+    autoProc.command = autoProc.queue[0]
+    autoProc.queue = autoProc.queue.slice(1)
+    autoProc.running = true
+  }
+
+  // ---- Paste a config ----
+
+  function addPasted(name, text) {
+    if (actionBusy || !Model.validDevice(name) || !Model.parseConf(text).ok) return
+    lastError = ""
+    pasteProc.secret = text
+    pasteProc.stdinEnabled = true
+    // mktemp -d is 0700 in RAM ($XDG_RUNTIME_DIR); the trap removes it even when the import fails.
+    pasteProc.command = ["sh", "-c",
+      'set -e; d=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/wg-paste.XXXXXX"); trap \'rm -rf "$d"\' EXIT; ' +
+      'umask 077; cat > "$d/$1.conf"; nmcli connection import type wireguard file "$d/$1.conf" >/dev/null',
+      "sh", name]
+    pasteProc.running = true
+  }
+
+  // ---- DNS and routes ----
+
+  function dnsMode(d) {
+    return d && d.dnsSearch.some(function(s) { return s.length > 1 && s.charAt(0) === "~" }) ? "only" : "all"
+  }
+
+  function saveDns(t, serversText, mode, domainsText) {
+    var servers = Model.parseInputList(serversText, Model.validIpv4)
+    if (servers === null) { lastError = strings.t("error.dns"); return }
+    var search = ["~"]
+    if (mode === "only") {
+      var domains = Model.parseInputList(String(domainsText).replace(/~/g, ""), Model.validDomain)
+      if (domains === null) { lastError = strings.t("error.domains"); return }
+      if (domains.length === 0) { lastError = strings.t("error.domainsEmpty"); return }
+      search = domains.map(function(d) { return "~" + d })
+    }
+    var steps = [["nmcli", "connection", "modify", "uuid", t.uuid, "ipv4.dns", servers.join(","), "ipv4.dns-search", search.join(",")]]
+    if (t.active) steps.push(upArgv(t.uuid))
+    runAction("dns", steps, t.uuid)
+  }
+
+  function saveRoutes(t, all, extraText) {
+    var d = details[t.uuid]
+    if (actionBusy || !d) return
+    if (d.peers !== 1) { lastError = strings.t("routes.multiPeer"); return }
+    var extra = Model.parseInputList(extraText, Model.validRoute)
+    if (extra === null) { lastError = strings.t("error.routes"); return }
+    extra = extra.filter(function(r) { return r !== "0.0.0.0/0" && r !== "::/0" })
+    var routes = (all ? ["0.0.0.0/0"].concat(d.allowedIps.indexOf("::/0") >= 0 ? ["::/0"] : []) : []).concat(extra)
+    if (routes.length === 0) { lastError = strings.t("error.routesEmpty"); return }
+    lastError = ""
+    busyUuid = t.uuid
+    peersProc.uuid = t.uuid
+    peersProc.routes = routes
+    peersProc.reconnect = t.active
+    // -s: the preshared key is part of the peer; reading without it and writing back would drop it.
+    peersProc.command = ["nmcli", "-s", "-g", "wireguard.peers", "connection", "show", "uuid", t.uuid]
+    peersProc.running = true
+  }
+
+  // ---- Traffic ----
+
   function readCounters() {
     var devs = [], paths = []
     for (var i = 0; i < activeTunnels.length; i++) {
@@ -133,7 +276,7 @@ BarWidget {
       devs.push(d)
       paths.push("/sys/class/net/" + d + "/statistics/rx_bytes", "/sys/class/net/" + d + "/statistics/tx_bytes")
     }
-    if (devs.length === 0) { samples = {}; speeds = {}; return }
+    if (devs.length === 0) { samples = {}; speeds = {}; history = {}; return }
     if (counterProc.running) return
     counterProc.devices = devs
     counterProc.command = ["cat"].concat(paths)
@@ -146,17 +289,48 @@ BarWidget {
   }
 
   function trafficText(t) {
-    if (!t.active) return strings.t("off")
+    var tag = connectMode(t.uuid)
+    tag = tag === "off" ? "" : "  ·  " + strings.t("tag." + tag)
+    if (!t.active) return strings.t("off") + tag
     var s = samples[t.device], v = speeds[t.device]
-    if (!s) return t.device
+    if (!s) return t.device + tag
     var totals = strings.t("traffic").arg(bytes(s.rx)).arg(bytes(s.tx))
-    return v ? strings.t("speed").arg(bytes(v.rx)).arg(bytes(v.tx)) + "  ·  " + totals : totals
+    return (v ? strings.t("speed").arg(bytes(v.rx)).arg(bytes(v.tx)) + "  ·  " + totals : totals) + tag
   }
 
-  onPopupOpenChanged: if (popupOpen) refresh()
+  function agoText(ms) {
+    if (!ms) return ""
+    var s = Math.max(0, Math.round((now - ms) / 1000))
+    if (s < 5) return strings.t("ago.now")
+    if (s < 120) return strings.t("ago.seconds").arg(Commons.I18n.formatNumber(s, 0))
+    return strings.t("ago.minutes").arg(Commons.I18n.formatNumber(Math.floor(s / 60), 0))
+  }
+
+  function durationText(ms) {
+    if (!ms) return ""
+    var d = Model.splitDuration(now - ms)
+    function two(n) { return (n < 10 ? "0" : "") + n }
+    if (d.h > 0) return strings.t("duration.hm").arg(d.h).arg(two(d.m))
+    if (d.m > 0) return strings.t("duration.ms").arg(d.m).arg(two(d.s))
+    return strings.t("duration.s").arg(d.s)
+  }
+
+  onPopupOpenChanged: {
+    if (popupOpen) refresh()
+    else { pasteOpen = false; confirmDeleteUuid = "" }
+  }
   Component.onCompleted: refresh()
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  FileView {
+    id: rulesFile
+    path: root.rulesPath
+    atomicWrites: true
+    printErrors: false
+    onLoaded: { root.rules = Model.parseRules(text()); root._rulesLoaded = true; root.applyOnDemand(false) }
+    onLoadFailed: { root.rules = {}; root._rulesLoaded = true; root.applyOnDemand(false) }
+  }
 
   // nmcli monitor prints a line on every NetworkManager change (tunnels, Wi-Fi, cables).
   // The content is ignored; it only says "look again".
@@ -170,10 +344,10 @@ BarWidget {
   Timer { id: monitorRestart; interval: 5000; onTriggered: monitorProc.running = true }
   Timer { id: debounce; interval: 300; onTriggered: root.refresh() }
 
-  // Traffic only while someone is looking at it.
+  // Counters while any tunnel is on, so the graph has history when the card opens.
   Timer {
-    interval: 2000
-    running: root.popupOpen && root.anyActive
+    interval: 1000
+    running: root.anyActive
     repeat: true
     triggeredOnStart: true
     onTriggered: root.readCounters()
@@ -185,16 +359,27 @@ BarWidget {
     stdout: StdioCollector { id: listOut }
     onExited: function(code) {
       if (code === 0) {
-        var list = Model.parseConnections(listOut.text), prev = root._prevActive, now = {}
+        var list = Model.parseConnections(listOut.text), prev = root._prevActive, now = {}, since = {}
         for (var i = 0; i < list.length; i++) {
           var t = list[i]
           now[t.uuid] = t.active
-          if (root._loaded && prev[t.uuid] !== undefined && prev[t.uuid] !== t.active)
-            root.notify(false, "low", strings.t(t.active ? "notify.connected" : "notify.disconnected").arg(t.name), "")
+          var changed = root._loaded && prev[t.uuid] !== undefined && prev[t.uuid] !== t.active
+          if (changed) root.notify(false, "low", strings.t(t.active ? "notify.connected" : "notify.disconnected").arg(t.name), "")
+          // shortcut: uptime counts from when the widget saw it connect; on before the shell started shows "—".
+          if (t.active) since[t.uuid] = changed ? Date.now() : root.upSince[t.uuid]
         }
         root._prevActive = now
-        root._loaded = true
+        root.upSince = since
         root.tunnels = list
+        root.networks = Model.parseActiveNetworks(listOut.text)
+        root.savedNetworks = Model.parseSavedNetworks(listOut.text)
+        root._loaded = true
+        // Forget rules of tunnels that are gone.
+        if (root._rulesLoaded && Object.keys(root.rules).some(function(u) { return now[u] === undefined })) {
+          var kept = {}
+          for (var u in root.rules) if (now[u] !== undefined) kept[u] = root.rules[u]
+          root.saveRules(kept)
+        }
         root.refreshDetails()
       }
       root.finish(listProc)
@@ -219,6 +404,7 @@ BarWidget {
       if (code === 0) {
         root.localSubnets = Model.parseLocalSubnets(routeOut.text, root.tunnels.map(function(t) { return t.device }).filter(Boolean))
         root.computeOverlaps()
+        root.applyOnDemand(false)
       }
       root.finish(routeProc)
     }
@@ -227,16 +413,31 @@ BarWidget {
   Process {
     id: actionProc
     property string kind: ""
+    property var steps: []
     stderr: StdioCollector { id: actionErr }
     onExited: function(code) {
-      root.busyUuid = ""
-      if (code !== 0) {
-        root.lastError = Model.shortError(actionErr.text)
-        root.notify(true, "normal", strings.t("notify.failed"), root.lastError)
-      } else if (kind === "import") {
-        root.notify(false, "low", strings.t("notify.imported"), strings.t("notify.importedBody"))
+      if (code === 0 && steps.length > 0) {
+        command = steps[0]
+        steps = steps.slice(1)
+        running = true
+        return
       }
+      steps = []
+      root.busyUuid = ""
+      if (code !== 0) root.fail(Model.shortError(actionErr.text))
+      else if (kind === "import") root.notify(false, "low", strings.t("notify.imported"), strings.t("notify.importedBody"))
+      else if (kind === "delete") root.confirmDeleteUuid = ""
       root.refresh()
+    }
+  }
+
+  Process {
+    id: autoProc
+    property var queue: []
+    stderr: StdioCollector { id: autoErr }
+    onExited: function(code) {
+      if (code !== 0) root.fail(Model.shortError(autoErr.text))
+      root.runAuto()
     }
   }
 
@@ -245,9 +446,74 @@ BarWidget {
     stdout: StdioCollector { id: pickOut }
     onExited: function(code) {
       var path = String(pickOut.text || "").split("\n")[0]
-      if (code === 0 && path !== "") root.runAction("import", ["nmcli", "connection", "import", "type", "wireguard", "file", path], "")
+      if (code === 0 && path !== "") root.runAction("import", [["nmcli", "connection", "import", "type", "wireguard", "file", path]], "")
       else if (code === 2) root.lastError = strings.t("import.failed")
       // 1 = nothing picked: a decision, not an error.
+    }
+  }
+
+  Process {
+    id: pasteProc
+    property string secret: ""
+    stderr: StdioCollector { id: pasteErr }
+    onStarted: {
+      write(secret)
+      secret = ""
+      stdinEnabled = false   // EOF for `cat`
+    }
+    onExited: function(code) {
+      secret = ""
+      if (code !== 0) { root.fail(Model.shortError(pasteErr.text)); return }
+      root.notify(false, "low", strings.t("notify.imported"), strings.t("notify.importedBody"))
+      root.pasteOpen = false
+      root.refresh()
+    }
+  }
+
+  // Route edits, step 1: read the one peer including its preshared key.
+  Process {
+    id: peersProc
+    property string uuid: ""
+    property var routes: []
+    property bool reconnect: false
+    stdout: StdioCollector { id: peersOut }
+    onExited: function(code) {
+      var line = code === 0 ? Model.setAllowedIps(peersOut.text, routes) : null
+      if (!line || line.indexOf("\n") >= 0) {
+        root.busyUuid = ""
+        root.lastError = strings.t("routes.multiPeer")
+        return
+      }
+      editProc.uuid = uuid
+      editProc.reconnect = reconnect
+      editProc.secret = "set wireguard.peers " + line + "\nsave persistent\nquit\n"
+      editProc.stdinEnabled = true
+      editProc.command = ["nmcli", "connection", "edit", "uuid", uuid]
+      editProc.running = true
+    }
+  }
+
+  // Step 2: write it back through nmcli's editor on stdin (argv is visible to every user; stdin isn't).
+  // The editor echoes commands on stdout, so stdout is not collected. It exits 0 even when `set` fails,
+  // so failure is an "Error:" line on stderr.
+  Process {
+    id: editProc
+    property string uuid: ""
+    property string secret: ""
+    property bool reconnect: false
+    stderr: StdioCollector { id: editErr }
+    onStarted: {
+      write(secret)
+      secret = ""
+      stdinEnabled = false
+    }
+    onExited: function(code) {
+      secret = ""
+      root.busyUuid = ""
+      var err = String(editErr.text || "").split("\n").filter(function(l) { return /^Error:/.test(l) })
+      if (code !== 0 || err.length > 0) root.fail(Model.shortError(err.length ? err[0] : editErr.text))
+      else if (reconnect) root.runAction("reconnect", [root.upArgv(uuid)], uuid)
+      root.refresh()
     }
   }
 
@@ -257,14 +523,21 @@ BarWidget {
     stdout: StdioCollector { id: counterOut }
     onExited: function(code) {
       if (code !== 0) { root.samples = {}; root.speeds = {}; return }
-      var now = Date.now(), raw = Model.parseCounters(counterOut.text, devices), next = {}, sp = {}
+      var now = Date.now(), raw = Model.parseCounters(counterOut.text, devices), next = {}, sp = {}, hist = {}, at = {}
       for (var dev in raw) {
         next[dev] = { rx: raw[dev].rx, tx: raw[dev].tx, t: now }
-        var r = Model.rate(root.samples[dev], next[dev])
+        var prev = root.samples[dev], old = root.history[dev] || {}
+        var r = Model.rate(prev, next[dev])
         if (r) sp[dev] = r
+        hist[dev] = r ? { rx: Model.pushHistory(old.rx, r.rx, root.historyLength), tx: Model.pushHistory(old.tx, r.tx, root.historyLength) }
+          : { rx: old.rx || [], tx: old.tx || [] }
+        at[dev] = prev && next[dev].rx > prev.rx ? now : root.rxAt[dev]
       }
       root.samples = next
       root.speeds = sp
+      root.history = hist
+      root.rxAt = at
+      root.now = now
     }
   }
 
@@ -292,8 +565,10 @@ BarWidget {
     }
   }
 
-  PopupCard {
+  // KeyboardPanel, not PopupCard: an xdg-popup never gets keyboard focus, and pasting needs it.
+  KeyboardPanel {
     id: popup
+    focusTarget: column
     anchorItem: root
     bar: root.bar
     owner: root
@@ -301,88 +576,188 @@ BarWidget {
     contentWidth: popup.fittedContentWidth(Style.space(360))
     contentHeight: popup.fittedContentHeight(column.implicitHeight)
 
-    Column {
-      id: column
-      width: parent.width
-      spacing: Style.space(12)
-
-      PanelHero {
-        id: hero
-        width: parent.width
-        title: strings.t("title")
-        meta: root.anyActive ? strings.tn("hero.on", root.activeTunnels.length).arg(Commons.I18n.formatNumber(root.activeTunnels.length, 0))
-          : strings.t("hero.off")
-        foreground: root.fg
-        fontFamily: Style.font.family
-        iconOpacity: root.anyActive ? 1 : 0.5
-        iconComponent: Component {
-          WireGuardIcon {
-            iconSize: Style.font.display
-            color: root.activeOverlap ? Commons.Color.urgent : root.anyActive ? Commons.Color.accent : root.fg
-          }
-        }
-        trailingControl: Component {
-          PanelActionButton {
-            iconText: "\u{F02FA}"   // md-import
-            tooltipText: strings.t("import")
-            foreground: root.fg
-            fontFamily: Style.font.family
-            fontSize: Style.font.iconLarge
-            enabled: !root.actionBusy
-            onClicked: root.pickFile()
-          }
-        }
-      }
-
-      Text {
-        visible: root.lastError !== ""
-        width: parent.width
-        textFormat: Text.PlainText
-        text: root.lastError
-        wrapMode: Text.Wrap
-        color: Commons.Color.urgent
-        font.family: Style.font.family
-        font.pixelSize: Style.font.bodySmall
-      }
-
-      PanelSeparator { foreground: root.fg }
+    Flickable {
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: column.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      interactive: contentHeight > height
 
       Column {
+        id: column
         width: parent.width
-        spacing: Style.space(10)
+        spacing: Style.space(12)
+        Keys.onEscapePressed: root.close()
 
-        PanelSectionHeader {
-          text: strings.t("section.tunnels").arg(Commons.I18n.formatNumber(root.tunnels.length, 0))
+        PanelHero {
+          width: parent.width
+          title: strings.t("title")
+          meta: root.anyActive ? strings.tn("hero.on", root.activeTunnels.length).arg(Commons.I18n.formatNumber(root.activeTunnels.length, 0))
+            : strings.t("hero.off")
           foreground: root.fg
-          font.capitalization: Font.AllUppercase
           fontFamily: Style.font.family
-        }
-
-        Text {
-          visible: root.tunnels.length === 0
-          width: parent.width
-          textFormat: Text.PlainText
-          text: strings.t("empty")
-          wrapMode: Text.Wrap
-          color: root.dim
-          font.family: Style.font.family
-          font.pixelSize: Style.font.body
-        }
-
-        Column {
-          id: rows
-          width: parent.width
-          spacing: Style.space(6)
-
-          Repeater {
-            model: root.tunnels
-            TunnelRow {
-              required property var modelData
-              width: rows.width
-              tunnel: modelData
+          iconOpacity: root.anyActive ? 1 : 0.5
+          iconComponent: Component {
+            WireGuardIcon {
+              iconSize: Style.font.display
+              color: root.activeOverlap ? Commons.Color.urgent : root.anyActive ? Commons.Color.accent : root.fg
+            }
+          }
+          trailingControl: Component {
+            PanelActionButton {
+              iconText: "\u{F0415}"   // md-plus
+              tooltipText: strings.t("add")
+              foreground: root.pasteOpen ? Commons.Color.accent : root.fg
+              fontFamily: Style.font.family
+              fontSize: Style.font.iconLarge
+              enabled: !root.actionBusy
+              onClicked: root.pasteOpen = !root.pasteOpen
             }
           }
         }
+
+        PasteBox {
+          visible: root.pasteOpen
+          width: parent.width
+        }
+
+        Text {
+          visible: root.lastError !== ""
+          width: parent.width
+          textFormat: Text.PlainText
+          text: root.lastError
+          wrapMode: Text.Wrap
+          color: Commons.Color.urgent
+          font.family: Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        PanelSeparator { foreground: root.fg }
+
+        Column {
+          width: parent.width
+          spacing: Style.space(10)
+
+          PanelSectionHeader {
+            text: strings.t("section.tunnels").arg(Commons.I18n.formatNumber(root.tunnels.length, 0))
+            foreground: root.fg
+            font.capitalization: Font.AllUppercase
+            fontFamily: Style.font.family
+          }
+
+          Text {
+            visible: root.tunnels.length === 0
+            width: parent.width
+            textFormat: Text.PlainText
+            text: strings.t("empty")
+            wrapMode: Text.Wrap
+            color: root.dim
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+          }
+
+          Column {
+            id: rows
+            width: parent.width
+            spacing: Style.space(6)
+
+            Repeater {
+              model: root.tunnels
+              TunnelRow {
+                required property var modelData
+                width: rows.width
+                tunnel: modelData
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---- Components ----
+
+  component PasteBox: Column {
+    id: pb
+    readonly property var conf: Model.parseConf(area.text)
+    readonly property bool nameOk: Model.validDevice(nameField.text)
+    spacing: Style.space(8)
+
+    onVisibleChanged: {
+      if (visible) { Qt.callLater(function() { nameField.forceActiveFocus() }); return }
+      area.text = ""   // don't keep a private key around
+      nameField.text = ""
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      text: strings.t("add.title")
+      color: root.fg
+      font.family: Style.font.family
+      font.pixelSize: Style.font.body
+    }
+
+    TextField {
+      id: nameField
+      width: parent.width
+      foreground: root.fg
+      placeholderText: strings.t("paste.name")
+      maximumLength: 15
+    }
+
+    QQC.ScrollView {
+      width: parent.width
+      height: Style.space(130)
+      QQC.TextArea {
+        id: area
+        placeholderText: strings.t("paste.placeholder")
+        placeholderTextColor: root.dim
+        color: root.fg
+        selectionColor: Commons.Color.accent
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+        wrapMode: TextEdit.WrapAnywhere
+        background: Rectangle { color: "transparent"; radius: Style.cornerRadius; border.width: 1; border.color: Qt.darker(root.fg, 2.2) }
+      }
+    }
+
+    Text {
+      width: parent.width
+      visible: text !== ""
+      textFormat: Text.PlainText
+      wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+      color: pb.conf.ok && (pb.nameOk || nameField.text === "") ? root.dim : Commons.Color.urgent
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+      text: pb.conf.error !== "" ? strings.t("paste.error." + pb.conf.error)
+        : !pb.conf.ok ? ""
+        : nameField.text !== "" && !pb.nameOk ? strings.t("paste.error.name")
+        : strings.t("paste.preview").arg(pb.conf.addresses.join(", ") || "—").arg(pb.conf.endpoints.join(", ") || "—").arg(pb.conf.allowedIps.join(", ") || "—")
+    }
+
+    RowLayout {
+      width: parent.width
+      spacing: Style.space(6)
+      Button {
+        text: "\u{F02FA}  " + strings.t("import")   // md-import
+        foreground: root.fg
+        enabled: !root.actionBusy
+        onClicked: root.pickFile()
+      }
+      Item { Layout.fillWidth: true }
+      Button {
+        text: strings.t("cancel")
+        foreground: root.fg
+        bordered: true
+        onClicked: root.pasteOpen = false
+      }
+      Button {
+        text: strings.t("paste.add")
+        foreground: root.fg
+        bordered: true
+        enabled: pb.conf.ok && pb.nameOk && !root.actionBusy
+        onClicked: root.addPasted(nameField.text, area.text)
       }
     }
   }
@@ -393,9 +768,18 @@ BarWidget {
     readonly property var info: root.details[tunnel.uuid]
     readonly property var clash: root.overlaps[tunnel.uuid] || []
     readonly property bool expanded: root.expandedUuid === tunnel.uuid
+    readonly property var hist: root.history[tunnel.device] || ({ rx: [], tx: [] })
+    readonly property var rule: root.rules[tunnel.uuid] || ({ mode: "none", networks: [] })
+    readonly property string mode: root.connectMode(tunnel.uuid)
+    readonly property bool routeAll: !!info && info.allowedIps.indexOf("0.0.0.0/0") >= 0
+    property string tab: "overview"
+    property string dnsModeEdit: ""   // the DNS choice while its domains aren't saved yet
+    readonly property string dnsModeShown: dnsModeEdit !== "" ? dnsModeEdit : root.dnsMode(info)
     // Where the name starts, so details line up under it.
     readonly property real textInset: Style.space(10) + Style.font.icon + Style.space(10)
     spacing: Style.space(6)
+
+    onExpandedChanged: dnsModeEdit = ""
 
     CursorSurface {
       width: parent.width
@@ -464,6 +848,28 @@ BarWidget {
           }
         }
 
+        // Only on the open row, so closed rows stay calm.
+        PanelActionButton {
+          visible: tr.expanded && tr.tunnel.active
+          Layout.alignment: Qt.AlignVCenter
+          iconText: "\u{F0450}"   // md-refresh
+          tooltipText: strings.t("reconnect")
+          foreground: root.fg
+          fontFamily: Style.font.family
+          enabled: !root.actionBusy
+          onClicked: root.runAction("reconnect", [root.upArgv(tr.tunnel.uuid)], tr.tunnel.uuid)
+        }
+        PanelActionButton {
+          visible: tr.expanded
+          Layout.alignment: Qt.AlignVCenter
+          iconText: "\u{F01B4}"   // md-delete
+          tooltipText: strings.t("delete")
+          foreground: root.fg
+          hoverColor: Commons.Color.urgent
+          fontFamily: Style.font.family
+          enabled: !root.actionBusy
+          onClicked: root.confirmDeleteUuid = tr.tunnel.uuid
+        }
         Text {
           Layout.alignment: Qt.AlignVCenter
           textFormat: Text.PlainText
@@ -485,42 +891,269 @@ BarWidget {
       }
     }
 
-    GridLayout {
+    Column {
       visible: tr.expanded && !!tr.info
       anchors.left: parent.left
       anchors.right: parent.right
-      anchors.leftMargin: tr.textInset
+      anchors.leftMargin: Style.space(10)
       anchors.rightMargin: Style.space(8)
-      columns: 2
-      columnSpacing: Style.space(14)
-      rowSpacing: Style.space(6)
+      spacing: Style.space(10)
 
-      Text { textFormat: Text.PlainText; text: strings.t("details.address"); color: root.dim; font.family: Style.font.family; font.pixelSize: Style.font.caption }
-      DetailValue { value: tr.info ? tr.info.addresses.join(", ") : "" }
-      Text { textFormat: Text.PlainText; text: strings.t("details.endpoint"); color: root.dim; font.family: Style.font.family; font.pixelSize: Style.font.caption }
-      DetailValue { value: tr.info ? tr.info.endpoints.join(", ") : "" }
-      Text { textFormat: Text.PlainText; text: strings.t("details.routes"); color: root.dim; font.family: Style.font.family; font.pixelSize: Style.font.caption }
-      DetailValue { value: tr.info ? tr.info.allowedIps.join(", ") : "" }
-
-      Text {
-        Layout.alignment: Qt.AlignVCenter
-        textFormat: Text.PlainText
-        text: strings.t("details.autoconnect")
-        color: root.dim
-        font.family: Style.font.family
-        font.pixelSize: Style.font.caption
+      RowLayout {
+        visible: root.confirmDeleteUuid === tr.tunnel.uuid
+        width: parent.width
+        spacing: Style.space(6)
+        Text {
+          Layout.fillWidth: true
+          textFormat: Text.PlainText
+          text: strings.t("delete.confirm").arg(tr.tunnel.name)
+          elide: Text.ElideRight
+          color: Commons.Color.urgent
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+        Button {
+          text: strings.t("cancel")
+          foreground: root.fg
+          bordered: true
+          fontSize: Style.font.caption
+          onClicked: root.confirmDeleteUuid = ""
+        }
+        Button {
+          text: strings.t("delete")
+          foreground: Commons.Color.urgent
+          bordered: true
+          fontSize: Style.font.caption
+          enabled: !root.actionBusy
+          onClicked: root.runAction("delete", [["nmcli", "connection", "delete", "uuid", tr.tunnel.uuid]], tr.tunnel.uuid)
+        }
       }
-      ToggleSwitch {
-        Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
-        checked: tr.info ? tr.info.autoconnect : false
-        busy: root.actionBusy
+
+      ButtonGroup {
+        anchors.horizontalCenter: parent.horizontalCenter
+        options: [
+          { value: "overview", label: strings.t("tab.overview") },
+          { value: "auto", label: strings.t("tab.auto") },
+          { value: "dns", label: strings.t("tab.dns") },
+          { value: "routes", label: strings.t("tab.routes") }
+        ]
+        value: tr.tab
         foreground: root.fg
-        onToggled: root.setAutoconnect(tr.tunnel.uuid, !checked)
+        onChanged: function(v) { tr.tab = v }
       }
+
+      // Overview: graph, counters, where it goes.
+      Column {
+        visible: tr.tab === "overview"
+        width: parent.width
+        spacing: Style.space(10)
+
+        TrafficBars {
+          visible: tr.tunnel.active
+          width: parent.width
+          rx: tr.hist.rx
+          tx: tr.hist.tx
+          color: Commons.Color.accent
+        }
+        GridLayout {
+          visible: tr.tunnel.active
+          width: parent.width
+          columns: 4
+          columnSpacing: Style.space(10)
+          rowSpacing: Style.space(4)
+          Caption { text: strings.t("details.received") }
+          Value { value: root.samples[tr.tunnel.device] ? root.bytes(root.samples[tr.tunnel.device].rx) : "" }
+          Caption { text: strings.t("details.sent") }
+          Value { value: root.samples[tr.tunnel.device] ? root.bytes(root.samples[tr.tunnel.device].tx) : "" }
+          Caption { text: strings.t("details.uptime") }
+          Value { value: root.durationText(root.upSince[tr.tunnel.uuid]) }
+          Caption { text: strings.t("details.lastReceived") }
+          Value { value: root.agoText(root.rxAt[tr.tunnel.device]) }
+        }
+        GridLayout {
+          width: parent.width
+          columns: 2
+          columnSpacing: Style.space(14)
+          rowSpacing: Style.space(4)
+          Caption { text: strings.t("details.address") }
+          Value { value: tr.info ? tr.info.addresses.join(", ") : "" }
+          Caption { text: strings.t("details.endpoint") }
+          Value { value: tr.info ? tr.info.endpoints.join(", ") : "" }
+          Caption { visible: !!tr.info && tr.info.mtu > 0; text: strings.t("details.mtu") }
+          Value { visible: !!tr.info && tr.info.mtu > 0; value: tr.info ? String(tr.info.mtu) : "" }
+        }
+      }
+
+      // Auto: Off / Always / Away from…
+      Column {
+        visible: tr.tab === "auto"
+        width: parent.width
+        spacing: Style.space(8)
+
+        RowLayout {
+          width: parent.width
+          spacing: Style.space(10)
+          Caption { text: strings.t("connect.label") }
+          Dropdown {
+            Layout.fillWidth: true
+            showLabel: false
+            options: [
+              { value: "off", label: strings.t("connect.off") },
+              { value: "always", label: strings.t("connect.always") },
+              { value: "away", label: strings.t("connect.away") }
+            ]
+            value: tr.mode
+            foreground: root.fg
+            fontFamily: Style.font.family
+            enabled: !root.actionBusy
+            onChanged: function(v) { if (v !== tr.mode) root.setConnectMode(tr.tunnel, v) }
+          }
+        }
+        Flow {
+          visible: tr.mode === "away" && tr.rule.networks.length > 0
+          width: parent.width
+          spacing: Style.space(6)
+          Repeater {
+            model: tr.rule.networks
+            Button {
+              required property string modelData
+              text: modelData + "  \u{F0156}"   // md-close
+              tooltipText: strings.t("connect.remove").arg(modelData)
+              foreground: root.fg
+              bordered: true
+              fontSize: Style.font.caption
+              onClicked: root.removeNetwork(tr.tunnel.uuid, modelData)
+            }
+          }
+        }
+        SearchableDropdown {
+          visible: tr.mode === "away"
+          width: parent.width
+          showLabel: false
+          triggerLabel: strings.t("connect.add")
+          placeholderText: strings.t("connect.search")
+          emptyText: strings.t("connect.none")
+          foreground: root.fg
+          fontFamily: Style.font.family
+          options: root.savedNetworks.filter(function(n) { return tr.rule.networks.indexOf(n.name) < 0 }).map(function(n) {
+            return { value: n.name, label: n.name, description: n.active ? strings.t("connect.current") : "" }
+          })
+          onChanged: function(v) { root.addNetwork(tr.tunnel.uuid, v); value = "" }
+        }
+        Hint { text: strings.t("connect.hint." + tr.mode) }
+      }
+
+      // DNS
+      GridLayout {
+        visible: tr.tab === "dns"
+        width: parent.width
+        columns: 2
+        columnSpacing: Style.space(10)
+        rowSpacing: Style.space(8)
+
+        Caption { text: strings.t("dns.label.servers") }
+        InputField {
+          id: dnsField
+          Layout.fillWidth: true
+          placeholderText: strings.t("dns.servers")
+          source: tr.info ? tr.info.dns.join(", ") : ""
+          onAccepted: root.saveDns(tr.tunnel, text, tr.dnsModeShown, domainsField.text)
+        }
+        Caption { text: strings.t("dns.label.useFor") }
+        Dropdown {
+          Layout.fillWidth: true
+          showLabel: false
+          options: [
+            { value: "all", label: strings.t("dns.useFor.all") },
+            { value: "only", label: strings.t("dns.useFor.only") }
+          ]
+          value: tr.dnsModeShown
+          foreground: root.fg
+          fontFamily: Style.font.family
+          enabled: !root.actionBusy
+          onChanged: function(v) {
+            if (v === "all") { tr.dnsModeEdit = ""; root.saveDns(tr.tunnel, dnsField.text, "all", "") }
+            else { tr.dnsModeEdit = "only"; domainsField.forceActiveFocus() }
+          }
+        }
+        Caption { visible: tr.dnsModeShown === "only"; text: strings.t("dns.label.domains") }
+        InputField {
+          id: domainsField
+          visible: tr.dnsModeShown === "only"
+          Layout.fillWidth: true
+          placeholderText: strings.t("dns.domains")
+          source: tr.info ? tr.info.dnsSearch.filter(function(s) { return s !== "~" }).map(function(s) { return s.replace(/^~/, "") }).join(", ") : ""
+          onAccepted: root.saveDns(tr.tunnel, dnsField.text, "only", text)
+        }
+      }
+
+      // Routes
+      Column {
+        visible: tr.tab === "routes"
+        width: parent.width
+        spacing: Style.space(8)
+
+        Hint { visible: !!tr.info && tr.info.peers !== 1; text: strings.t("routes.multiPeer") }
+        RowLayout {
+          width: parent.width
+          enabled: !!tr.info && tr.info.peers === 1
+          Text {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            text: strings.t("routes.all")
+            color: root.fg
+            font.family: Style.font.family
+            font.pixelSize: Style.font.caption
+          }
+          ToggleSwitch {
+            checked: tr.routeAll
+            busy: root.actionBusy
+            foreground: root.fg
+            onToggled: root.saveRoutes(tr.tunnel, !tr.routeAll, routesField.text)
+          }
+        }
+        Caption { text: strings.t("routes.label") }
+        InputField {
+          id: routesField
+          enabled: !!tr.info && tr.info.peers === 1 && !root.actionBusy
+          placeholderText: strings.t("routes.extra")
+          source: tr.info ? tr.info.allowedIps.filter(function(r) { return r !== "0.0.0.0/0" && r !== "::/0" }).join(", ") : ""
+          onAccepted: root.saveRoutes(tr.tunnel, tr.routeAll, text)
+        }
+      }
+
+      Hint { visible: tr.tab === "dns" || tr.tab === "routes"; text: strings.t("saveHint") }
     }
   }
 
-  component DetailValue: Text {
+  // A text field that shows the saved value until you start editing it. Saved on Enter.
+  component InputField: TextField {
+    id: inf
+    property string source: ""
+    width: parent ? parent.width : 0
+    foreground: root.fg
+    font.pixelSize: Style.font.caption
+    enabled: !root.actionBusy
+    Binding on text { value: inf.source; when: !inf.activeFocus; restoreMode: Binding.RestoreNone }
+  }
+
+  component Hint: Text {
+    width: parent ? parent.width : 0
+    textFormat: Text.PlainText
+    wrapMode: Text.Wrap
+    color: root.dim
+    font.family: Style.font.family
+    font.pixelSize: Style.font.caption
+  }
+
+  component Caption: Text {
+    textFormat: Text.PlainText
+    color: root.dim
+    font.family: Style.font.family
+    font.pixelSize: Style.font.caption
+  }
+
+  component Value: Text {
     Layout.fillWidth: true
     textFormat: Text.PlainText
     wrapMode: Text.WrapAtWordBoundaryOrAnywhere   // break at ", ", split an address only if it alone is too long

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "hemmem.wireguard",
   "name": "WireGuard",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "hemmem",
   "license": "MIT",
   "description": "Turn NetworkManager WireGuard tunnels on and off from the bar, see their speed and traffic, get warned when a tunnel overlaps your network, and import .conf files.",
