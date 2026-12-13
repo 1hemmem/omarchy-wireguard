@@ -5,7 +5,7 @@
   "version": "0.3.0",
   "author": "hemmem",
   "license": "MIT",
-  "description": "Turn NetworkManager WireGuard tunnels on and off from the bar, see their speed and traffic, get warned when a tunnel overlaps your network, and import .conf files.",
+  "description": "Switch and watch your NetworkManager WireGuard tunnels from the bar: live traffic, add tunnels by pasting a config, auto-start away from home, per-tunnel DNS and routes, and overlap warnings.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "WireGuard",
-    "description": "Toggle WireGuard tunnels, see speed and overlaps, import .conf files.",
+    "description": "Switch tunnels, watch traffic, add tunnels, auto-start away from home, edit DNS and routes.",
     "category": "Network",
     "allowMultiple": false,
     "defaultSection": "right",

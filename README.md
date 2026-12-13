@@ -2,6 +2,8 @@
 
 A bar widget for the WireGuard tunnels NetworkManager knows about: switch them, watch them, add and edit them, and have them connect on their own when you're away from home.
 
+![The card: traffic graph and Auto Start](preview.webp)
+
 It only uses `nmcli`, `ip` and `/sys` as your own user. It needs no root and never runs `wg-quick`.
 
 ## Features
@@ -59,9 +61,19 @@ Wider routes such as `0.0.0.0/0` (a full tunnel) or `192.168.0.0/16` are fine: y
 ## Install
 
 ```sh
-omarchy plugin add <git-url> --enable
-omarchy bar put hemmem.wireguard --section right
+omarchy plugin add https://github.com/1hemmem/omarchy-wireguard.git --enable
 ```
+
+It lands on the right of the bar. Move it with `omarchy bar move hemmem.wireguard --section <section>`.
+
+## Remove
+
+```sh
+omarchy plugin remove hemmem.wireguard
+rm -rf ~/.local/state/hemmem.wireguard    # Auto Start lists
+```
+
+Your tunnels stay in NetworkManager.
 
 ## Settings
 

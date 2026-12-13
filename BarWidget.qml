@@ -523,7 +523,8 @@ BarWidget {
           var changed = root._loaded && prev[t.uuid] !== undefined && prev[t.uuid] !== t.active
           if (changed) root.notify(false, "low", strings.t(t.active ? "notify.connected" : "notify.disconnected").arg(t.name), "")
           // shortcut: uptime counts from when the widget saw it connect; on before the shell started shows "—".
-          if (t.active) since[t.uuid] = changed ? Date.now() : root.upSince[t.uuid]
+          // A tunnel added while the shell runs shows up already on: that's a connect too.
+          if (t.active) since[t.uuid] = root._loaded && prev[t.uuid] !== true ? Date.now() : root.upSince[t.uuid]
         }
         root._prevActive = now
         root.upSince = since
