@@ -41,9 +41,12 @@ BarWidget {
   property bool _loaded: false
   property bool _rulesLoaded: false
   property string _networkKey: "\u0000"   // never a real key, so the first look always applies rules
-  // Auto Start only decides on tunnel details + local routes from the same, latest refresh.
-  property bool _detailsFresh: false
-  property bool _routesFresh: false
+  // Each refresh gets a number; every lookup remembers the refresh it belongs to. Auto Start only acts
+  // when the list, details and routes all succeeded for the latest one.
+  property int _gen: 0
+  property int _listGen: -1
+  property int _detailsGen: -1
+  property int _routesGen: -1
   property var _prevActive: ({})    // uuid -> bool, to notice connects/disconnects
   property var _overlapNotified: ({})
 
@@ -219,36 +222,37 @@ BarWidget {
     else if (t === "i") pickFile()
   }
 
-  // Start a Process, or queue one more run if it's busy, so the last change is never missed.
-  function start(proc, argv) {
-    if (proc.running) { proc.again = argv; return }
+  // Start a Process for refresh number gen, or queue one more run if it's busy, so the last change
+  // is never missed. proc.gen is always the refresh the running command belongs to.
+  function start(proc, argv, gen) {
+    if (proc.running) { proc.again = argv; proc.againGen = gen; return }
     proc.command = argv
+    proc.gen = gen
     proc.running = true
   }
   function finish(proc) {
     if (proc.again === null) return
     var argv = proc.again
     proc.again = null
-    start(proc, argv)
+    start(proc, argv, proc.againGen)
   }
 
-  // A refresh starting makes the last results stale: Auto Start waits until this one fully succeeds.
+  // A new number makes every earlier result stale at once, whatever is still running or fails later.
   function refresh() {
-    _detailsFresh = _routesFresh = false
-    start(listProc, ["nmcli", "-t", "-f", "NAME,UUID,TYPE,DEVICE,ACTIVE", "connection", "show"])
+    _gen++
+    start(listProc, ["nmcli", "-t", "-f", "NAME,UUID,TYPE,DEVICE,ACTIVE", "connection", "show"], _gen)
   }
 
-  function refreshDetails() {
+  function refreshDetails(gen) {
     var argv = ["nmcli", "-t", "-f", "connection.uuid,connection.autoconnect,ipv4.addresses,ipv4.dns,ipv4.dns-search,wireguard.mtu,wireguard.peers", "connection", "show"]
     for (var i = 0; i < tunnels.length; i++) argv.push("uuid", tunnels[i].uuid)
-    _detailsFresh = _routesFresh = false
-    if (tunnels.length > 0) start(detailsProc, argv)
-    else { details = {}; _detailsFresh = true }
-    start(routeProc, ["ip", "-j", "-4", "route", "show", "scope", "link", "proto", "kernel"])
+    if (tunnels.length > 0) start(detailsProc, argv, gen)
+    else { details = {}; _detailsGen = gen }
+    start(routeProc, ["ip", "-j", "-4", "route", "show", "scope", "link", "proto", "kernel"], gen)
   }
 
-  // Tunnel list, details and local routes all from the latest refresh, none still loading.
-  function inputsFresh() { return _detailsFresh && _routesFresh && !listProc.running }
+  // The latest refresh's list, details and routes all succeeded.
+  function inputsFresh() { return _listGen === _gen && _detailsGen === _gen && _routesGen === _gen }
 
   // Called as each lookup lands; Auto Start waits until both are in.
   function lookupsDone() {
@@ -386,7 +390,8 @@ BarWidget {
       autoProc.queue = autoProc.queue.slice(1)
       var t = tunnels.filter(function(x) { return x.uuid === uuid })[0]
       if (!t) continue
-      var overlapping = details[uuid] ? (overlaps[uuid] || []).length > 0 : undefined   // unknown: don't start it
+      var d = details[uuid]   // routes not (fully) read: overlap unknown, so don't start it
+      var overlapping = d && d.routesKnown ? (overlaps[uuid] || []).length > 0 : undefined
       var action = Model.onDemandAction(rules[uuid], networks, t.active, overlapping)
       if (!action) continue
       autoProc.command = ["nmcli", "-w", "20", "connection", action, "uuid", uuid]
@@ -435,6 +440,7 @@ BarWidget {
     var d = details[t.uuid]
     if (actionBusy || !d) return
     if (d.peers !== 1) { lastError = strings.t("routes.multiPeer"); return }
+    if (!d.routesKnown) { lastError = strings.t("routes.tooMany"); return }
     var extra = Model.parseInputList(extraText, Model.validRoute)
     if (extra === null) { lastError = strings.t("error.routes"); return }
     extra = extra.filter(function(r) { return r !== "0.0.0.0/0" && r !== "::/0" })
@@ -540,6 +546,8 @@ BarWidget {
   Process {
     id: listProc
     property var again: null
+    property int gen: 0
+    property int againGen: 0
     stdout: StdioCollector { id: listOut }
     onExited: function(code) {
       if (code === 0) {
@@ -565,7 +573,8 @@ BarWidget {
           for (var u in root.rules) if (now[u] !== undefined) kept[u] = root.rules[u]
           root.saveRules(kept)
         }
-        root.refreshDetails()
+        root._listGen = listProc.gen
+        root.refreshDetails(listProc.gen)
       }
       root.finish(listProc)
     }
@@ -574,10 +583,11 @@ BarWidget {
   Process {
     id: detailsProc
     property var again: null
+    property int gen: 0
+    property int againGen: 0
     stdout: StdioCollector { id: detailsOut }
     onExited: function(code) {
-      // A newer lookup queued behind this one means this result is already stale.
-      if (code === 0) { root.details = Model.parseDetails(detailsOut.text); root._detailsFresh = detailsProc.again === null }
+      if (code === 0) { root.details = Model.parseDetails(detailsOut.text); root._detailsGen = detailsProc.gen }
       root.lookupsDone()
       root.finish(detailsProc)
     }
@@ -586,12 +596,14 @@ BarWidget {
   Process {
     id: routeProc
     property var again: null
+    property int gen: 0
+    property int againGen: 0
     stdout: StdioCollector { id: routeOut }
     onExited: function(code) {
       var subnets = code === 0 ? Model.parseLocalSubnets(routeOut.text, root.tunnels.map(function(t) { return t.device }).filter(Boolean)) : null
       if (subnets) {   // unreadable output keeps the old list on screen but never counts as fresh
         root.localSubnets = subnets
-        root._routesFresh = routeProc.again === null
+        root._routesGen = routeProc.gen
       }
       root.lookupsDone()
       root.finish(routeProc)
@@ -1007,6 +1019,8 @@ BarWidget {
     readonly property var rule: root.rules[tunnel.uuid] || ({ mode: "none", networks: [] })
     readonly property string mode: root.connectMode(tunnel.uuid)
     readonly property bool routeAll: !!info && info.allowedIps.indexOf("0.0.0.0/0") >= 0
+    // One peer, and its full route list was read: saving can't drop routes it never saw.
+    readonly property bool routesEditable: !!info && info.peers === 1 && info.routesKnown
     readonly property string tab: root.tabOf(tunnel.uuid)
     readonly property string u: tunnel.uuid
     property string dnsModeEdit: ""   // the DNS choice while its domains aren't saved yet
@@ -1358,10 +1372,10 @@ BarWidget {
         width: parent.width
         spacing: Style.space(8)
 
-        Hint { visible: !!tr.info && tr.info.peers !== 1; text: strings.t("routes.multiPeer") }
+        Hint { visible: !!tr.info && !tr.routesEditable; text: strings.t(tr.info && tr.info.peers !== 1 ? "routes.multiPeer" : "routes.tooMany") }
         RowLayout {
           width: parent.width
-          enabled: !!tr.info && tr.info.peers === 1
+          enabled: tr.routesEditable
           Text {
             Layout.fillWidth: true
             textFormat: Text.PlainText
@@ -1384,7 +1398,7 @@ BarWidget {
         InputField {
           id: routesField
           navKey: "routes.field:" + tr.u
-          enabled: !!tr.info && tr.info.peers === 1 && !root.actionBusy
+          enabled: tr.routesEditable && !root.actionBusy
           placeholderText: strings.t("routes.extra")
           source: tr.info ? tr.info.allowedIps.filter(function(r) { return r !== "0.0.0.0/0" && r !== "::/0" }).join(", ") : ""
           onAccepted: root.saveRoutes(tr.tunnel, tr.routeAll, text)

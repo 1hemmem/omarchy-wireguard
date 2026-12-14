@@ -68,6 +68,8 @@ function formatBytes(n) {
 }
 
 var MAX_LIST = 64
+// Routes kept for the overlap check. Past this the check can't be complete, so it reads as "unknown".
+var MAX_ROUTES = 1024
 // A peer's public key at the start of each peer in a wireguard.peers value.
 var PEER_KEY_RE = /(?:^|,\s*)[A-Za-z0-9+\/]{43}=/g
 
@@ -76,8 +78,9 @@ function splitList(s) {
 }
 
 // `nmcli -t -f connection.uuid,connection.autoconnect,ipv4.addresses,ipv4.dns,ipv4.dns-search,wireguard.mtu,wireguard.peers
-//  connection show uuid A uuid B` → { uuid: { autoconnect, addresses[], allowedIps[], endpoints[], dns[], dnsSearch[], mtu, peers } }.
-// A block starts at each connection.uuid line.
+//  connection show uuid A uuid B` → { uuid: { autoconnect, addresses[], allowedIps[], endpoints[], dns[], dnsSearch[], mtu, peers,
+//  routesKnown } }. A block starts at each connection.uuid line. routesKnown: a peers line was read and allowedIps
+//  is complete, so the overlap check can trust it.
 function parseDetails(text) {
   var out = {}, cur = null
   var lines = String(text || "").split("\n")
@@ -86,7 +89,7 @@ function parseDetails(text) {
     if (at < 0) continue
     var key = lines[i].slice(0, at), value = lines[i].slice(at + 1).replace(/\\(.)/g, "$1")
     if (key === "connection.uuid") {
-      cur = UUID_RE.test(value) ? (out[value] = { autoconnect: false, addresses: [], allowedIps: [], endpoints: [], dns: [], dnsSearch: [], mtu: 0, peers: 0 }) : null
+      cur = UUID_RE.test(value) ? (out[value] = { autoconnect: false, addresses: [], allowedIps: [], endpoints: [], dns: [], dnsSearch: [], mtu: 0, peers: 0, routesKnown: false }) : null
     } else if (!cur) {
       continue
     } else if (key === "connection.autoconnect") {
@@ -104,9 +107,10 @@ function parseDetails(text) {
       var m, re = /(allowed-ips|endpoint)=([^\s,]+)/g
       while ((m = re.exec(value)) !== null) {
         if (m[1] === "endpoint") cur.endpoints.push(m[2].slice(0, 255))
-        else cur.allowedIps = cur.allowedIps.concat(splitList(m[2]))
+        else cur.allowedIps = cur.allowedIps.concat(m[2].split(/[;\s]+/).filter(Boolean))
       }
-      cur.allowedIps = cur.allowedIps.slice(0, MAX_LIST)
+      cur.routesKnown = cur.allowedIps.length <= MAX_ROUTES
+      cur.allowedIps = cur.allowedIps.slice(0, MAX_ROUTES)
       cur.endpoints = cur.endpoints.slice(0, MAX_LIST)
     }
   }
@@ -134,13 +138,14 @@ function cidrInside(inner, outer) {
 }
 
 // `ip -j -4 route show scope link proto kernel` → [{ subnet, dev }], minus the tunnels' own devices.
-// null when the output isn't a JSON array (no routes prints "[]"): unknown, not "no networks".
+// null when the output isn't a JSON array (no routes prints "[]") or has too many to check: unknown, not "no networks".
 function parseLocalSubnets(json, skipDevices) {
   var routes
   try { routes = JSON.parse(String(json || "")) } catch (e) { return null }
   if (!Array.isArray(routes)) return null
   var out = []
-  for (var i = 0; i < routes.length && out.length < MAX_LIST; i++) {
+  if (routes.length > MAX_ROUTES) return null
+  for (var i = 0; i < routes.length; i++) {
     var r = routes[i] || {}
     if (!validDevice(r.dev) || (skipDevices || []).indexOf(r.dev) >= 0 || !parseCidr(r.dst)) continue
     out.push({ subnet: String(r.dst), dev: r.dev })
@@ -289,8 +294,10 @@ function validRoute(s) {
 }
 
 // "a, b c" → list if every item passes `check`, else null.
+// null when any item fails check, or when there are more than anything here should hold (never silently cut).
 function parseInputList(text, check) {
-  var items = splitList(text)
+  var items = String(text || "").split(/[,;\s]+/).filter(Boolean)
+  if (items.length > MAX_ROUTES) return null
   for (var i = 0; i < items.length; i++) if (!check(items[i])) return null
   return items
 }

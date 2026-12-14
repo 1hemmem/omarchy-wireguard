@@ -57,6 +57,7 @@
   "routes.all": "Route all traffic",
   "routes.extra": "Routes, e.g. 10.0.0.0/24, 192.168.1.0/24",
   "routes.multiPeer": "Editing routes needs a tunnel with exactly one peer",
+  "routes.tooMany": "This tunnel has too many routes to edit here",
   "saveHint": "Press Enter to save. A tunnel that is on reconnects to apply.",
   "error.dns": "DNS servers must be IPv4 addresses",
   "error.domains": "Domains can only have letters, digits, dots and dashes",

@@ -83,11 +83,17 @@ assert.deepEqual(det[U1], {
   autoconnect: false, addresses: ["10.9.0.2/32"],
   allowedIps: ["10.9.0.0/24", "192.168.1.0/24", "10.8.0.0/24"],
   endpoints: ["vpn.example.net:51820", "[2001:db8::1]:51820"],
-  dns: [], dnsSearch: [], mtu: 0, peers: 2,
+  dns: [], dnsSearch: [], mtu: 0, peers: 2, routesKnown: true,
 })
 assert.deepEqual(det[U2], { autoconnect: true, addresses: ["10.1.0.2/32", "10.1.0.3/32"], allowedIps: [], endpoints: [],
-  dns: [], dnsSearch: [], mtu: 0, peers: 0 })
+  dns: [], dnsSearch: [], mtu: 0, peers: 0, routesKnown: true })   // empty peers line: really no routes
 assert.equal(Object.keys(det).length, 2)
+// routes only "known" when the peers line was read and nothing was cut
+assert.equal(M.parseDetails(`connection.uuid:${U1}\nipv4.addresses:10.9.0.2/32`)[U1].routesKnown, false)
+const routeList = (n) => Array.from({ length: n }, (_, i) => `10.${i >> 8}.${i & 255}.0/24`)
+const big = M.parseDetails(`connection.uuid:${U1}\nwireguard.peers:${K1} allowed-ips=${routeList(1500).join(";")}`)[U1]
+assert.equal(big.routesKnown, false)
+assert.equal(M.parseDetails(`connection.uuid:${U1}\nwireguard.peers:${K1} allowed-ips=${routeList(100).join(";")}`)[U1].allowedIps.length, 100)
 
 // cidr
 assert.deepEqual(M.parseCidr("192.168.1.77/24"), { net: 0xC0A80100, len: 24 })
@@ -115,6 +121,7 @@ assert.equal(M.parseLocalSubnets("{oops", []), null)
 assert.equal(M.parseLocalSubnets('{"a":1}', []), null)
 assert.equal(M.parseLocalSubnets("", []), null)
 assert.deepEqual(M.parseLocalSubnets("[]\n", []), [])   // really no routes
+assert.equal(M.parseLocalSubnets(JSON.stringify(Array.from({ length: 1500 }, () => ({ dst: "10.0.0.0/24", dev: "eth0" }))), []), null)
 
 // rate
 assert.deepEqual(M.rate({ rx: 0, tx: 0, t: 0 }, { rx: 2048, tx: 1024, t: 2000 }), { rx: 1024, tx: 512 })
@@ -199,6 +206,8 @@ assert.equal(M.parseInputList("1.1.1.1, evil;rm", M.validIpv4), null)
 assert.equal(M.parseInputList("10.0.0.0/8", M.validIpv4), null)
 assert.deepEqual(M.parseInputList("", M.validIpv4), [])
 assert.deepEqual(M.parseInputList("home.lan lan", M.validDomain), ["home.lan", "lan"])
+assert.equal(M.parseInputList(routeList(100).join(", "), M.validRoute).length, 100)   // never cut silently
+assert.equal(M.parseInputList(routeList(1500).join(", "), M.validRoute), null)
 for (const bad of ["-x", "a..b", "b/c", "~lan", "x-", ""]) assert.ok(!M.validDomain(bad), bad)
 assert.ok(M.validRoute("192.168.1.0/24") && M.validRoute("fd00::/8") && M.validRoute("::/0"))
 for (const bad of ["192.168.1.0", "300.1.1.1/24", "x/24", "1.2.3.4/40"]) assert.ok(!M.validRoute(bad), bad)
