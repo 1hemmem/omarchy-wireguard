@@ -117,9 +117,12 @@ function parseDetails(text) {
   return out
 }
 
-// "a.b.c.d/n" (or a bare address = /32) → { net, len } with net masked, or null. IPv4 only.
+// "a.b.c.d/n" or "x:y::z/n" (a bare address = /32 or /128) → { net, len } with net masked, or null.
+// IPv4 net is a number, IPv6 net is 8 16-bit groups. No zone ids or embedded IPv4.
 function parseCidr(s) {
-  var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/.exec(String(s || ""))
+  s = String(s || "")
+  if (s.indexOf(":") >= 0) return parseCidr6(s)
+  var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/.exec(s)
   if (!m) return null
   var len = m[5] === undefined ? 32 : Number(m[5]), ip = 0
   if (len > 32) return null
@@ -133,21 +136,47 @@ function parseCidr(s) {
 
 function maskOf(len) { return len === 0 ? 0 : (0xFFFFFFFF << (32 - len)) >>> 0 }
 
-function cidrInside(inner, outer) {
-  return inner.len >= outer.len && ((inner.net & maskOf(outer.len)) >>> 0) === outer.net
+function parseCidr6(s) {
+  var m = /^([0-9A-Fa-f:]{2,39})(?:\/(\d{1,3}))?$/.exec(s)
+  if (!m) return null
+  var len = m[2] === undefined ? 128 : Number(m[2]), halves = m[1].split("::")
+  if (len > 128 || halves.length > 2) return null
+  var head = halves[0] ? halves[0].split(":") : [], tail = halves.length === 2 && halves[1] ? halves[1].split(":") : []
+  var gap = 8 - head.length - tail.length
+  if (halves.length === 2 ? gap < 1 : gap !== 0) return null
+  for (var i = 0; i < gap; i++) head.push("0")
+  var groups = head.concat(tail), net = []
+  for (i = 0; i < 8; i++) {
+    if (!/^[0-9A-Fa-f]{1,4}$/.test(groups[i])) return null
+    net.push(parseInt(groups[i], 16))
+  }
+  return { net: mask6(net, len), len: len }
 }
 
-// `ip -j -4 route show scope link proto kernel` → [{ subnet, dev }], minus the tunnels' own devices.
+function mask6(net, len) {
+  return net.map(function(g, i) { return g & (0xFFFF << (16 - Math.min(16, Math.max(0, len - 16 * i)))) & 0xFFFF })
+}
+
+// false across families.
+function cidrInside(inner, outer) {
+  if (typeof inner.net !== typeof outer.net || inner.len < outer.len) return false
+  if (typeof inner.net === "number") return ((inner.net & maskOf(outer.len)) >>> 0) === outer.net
+  return mask6(inner.net, outer.len).join() === outer.net.join()
+}
+
+// `ip -j route` output, or an array of several (one per family) → on-link [{ subnet, dev }], minus the
+// tunnels' own devices. Routes via a gateway or of a special type (unreachable, …) aren't networks you're on.
 // null when the output isn't a JSON array (no routes prints "[]") or has too many to check: unknown, not "no networks".
 function parseLocalSubnets(json, skipDevices) {
   var routes
   try { routes = JSON.parse(String(json || "")) } catch (e) { return null }
   if (!Array.isArray(routes)) return null
+  routes = Array.prototype.concat.apply([], routes)
   var out = []
   if (routes.length > MAX_ROUTES) return null
   for (var i = 0; i < routes.length; i++) {
     var r = routes[i] || {}
-    if (!validDevice(r.dev) || (skipDevices || []).indexOf(r.dev) >= 0 || !parseCidr(r.dst)) continue
+    if (r.gateway || r.type || !validDevice(r.dev) || (skipDevices || []).indexOf(r.dev) >= 0 || !parseCidr(r.dst)) continue
     out.push({ subnet: String(r.dst), dev: r.dev })
   }
   return out
@@ -287,7 +316,7 @@ function validDomain(s) {
   s = String(s)
   return s.length <= 253 && s.split(".").every(function(l) { return l.length <= 63 && /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$/.test(l) })
 }
-// IPv4 checked properly; IPv6 only by shape (we don't do IPv6 math), so existing v6 routes survive an edit.
+// Both families checked properly; anything IPv6-shaped also passes, so an existing odd v6 route survives an edit.
 function validRoute(s) {
   s = String(s)
   return parseCidr(s) !== null && s.indexOf("/") > 0 || /^[0-9A-Fa-f:]+:[0-9A-Fa-f:]*\/\d{1,3}$/.test(s)

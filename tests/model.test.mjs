@@ -98,7 +98,13 @@ assert.equal(M.parseDetails(`connection.uuid:${U1}\nwireguard.peers:${K1} allowe
 // cidr
 assert.deepEqual(M.parseCidr("192.168.1.77/24"), { net: 0xC0A80100, len: 24 })
 assert.deepEqual(M.parseCidr("10.0.0.1"), { net: 0x0A000001, len: 32 })
-for (const bad of ["256.1.1.1/24", "1.2.3.4/33", "fd00::/8", "", "1.2.3/24"]) assert.equal(M.parseCidr(bad), null, bad)
+for (const bad of ["256.1.1.1/24", "1.2.3.4/33", "", "1.2.3/24"]) assert.equal(M.parseCidr(bad), null, bad)
+assert.deepEqual(M.parseCidr("fd00:1:2:3::77/64"), { net: [0xfd00, 1, 2, 3, 0, 0, 0, 0], len: 64 })
+assert.deepEqual(M.parseCidr("::1"), { net: [0, 0, 0, 0, 0, 0, 0, 1], len: 128 })
+assert.deepEqual(M.parseCidr("::/0"), { net: [0, 0, 0, 0, 0, 0, 0, 0], len: 0 })
+assert.deepEqual(M.parseCidr("fd00:abcd::/20").net, [0xfd00, 0xa000, 0, 0, 0, 0, 0, 0])
+for (const bad of ["fd00::/129", "1::2::3", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7::8", "fd00::g/64", ":::", "::ffff:1.2.3.4", "fe80::1%wlan0"])
+  assert.equal(M.parseCidr(bad), null, bad)
 
 // overlaps: only tunnel routes as or more specific than a local subnet count
 const lan = [{ subnet: "192.168.1.0/24", dev: "wlp1s0" }]
@@ -107,7 +113,12 @@ assert.deepEqual(ov(["192.168.1.0/24"]), ["192.168.1.0/24"])     // equal
 assert.deepEqual(ov(["192.168.1.1/32"]), ["192.168.1.1/32"])     // inside
 assert.deepEqual(ov(["192.168.0.0/16"]), [])                     // wider: local wins
 assert.deepEqual(ov(["0.0.0.0/0"]), [])                          // full tunnel: local wins
-assert.deepEqual(ov(["10.9.0.0/24", "garbage", "fd00::/8"]), []) // unrelated / not IPv4
+assert.deepEqual(ov(["10.9.0.0/24", "garbage", "fd00::/8"]), []) // unrelated / other family
+const lan6 = [{ subnet: "fd55:7f02:cecc::/64", dev: "wlp1s0" }]
+const ov6 = (ips) => M.findOverlaps(ips, lan6).map(o => o.prefix)
+assert.deepEqual(ov6(["fd55:7f02:cecc::/64"]), ["fd55:7f02:cecc::/64"])   // equal
+assert.deepEqual(ov6(["fd55:7f02:cecc:0:1::/80"]), ["fd55:7f02:cecc:0:1::/80"]) // inside
+assert.deepEqual(ov6(["fd55:7f02:cecc::/48", "::/0", "fd55:7f02:cecd::/64", "192.168.1.0/24"]), []) // wider / beside / other family
 assert.deepEqual(M.findOverlaps(["192.168.1.0/24"], lan)[0], { prefix: "192.168.1.0/24", subnet: "192.168.1.0/24", dev: "wlp1s0" })
 
 // local subnets: skips tunnel devices and bad rows; bad output is unknown (null), not "none"
@@ -117,6 +128,13 @@ assert.deepEqual(M.parseLocalSubnets(JSON.stringify([
   { dst: "nope", dev: "eth0" },
   { dst: "10.0.0.0/8", dev: "../x" },
 ]), ["wg-home"]), [{ subnet: "192.168.1.0/24", dev: "wlp1s0" }])
+assert.deepEqual(M.parseLocalSubnets(JSON.stringify([   // one array per family, as the widget runs it
+  [{ dst: "192.168.1.0/24", dev: "wlp1s0" }],
+  [{ dst: "fd55:7f02:cecc::/64", dev: "wlp1s0", protocol: "ra" },
+   { dst: "fd55:7f02:cecc::/48", gateway: "fe80::1", dev: "wlp1s0" },
+   { dst: "fd00::/96", dev: "lo", type: "unreachable" }],
+]), []), [{ subnet: "192.168.1.0/24", dev: "wlp1s0" }, { subnet: "fd55:7f02:cecc::/64", dev: "wlp1s0" }])
+assert.equal(M.parseLocalSubnets("[[],", []), null)   // second family failed mid-way
 assert.equal(M.parseLocalSubnets("{oops", []), null)
 assert.equal(M.parseLocalSubnets('{"a":1}', []), null)
 assert.equal(M.parseLocalSubnets("", []), null)

@@ -44,7 +44,7 @@ Wider routes such as `0.0.0.0/0` (a full tunnel) or `192.168.0.0/16` are fine: y
 
 - The card warns about overlaps for tunnels that are **on or off**, so you see it before switching one on.
 - A notification fires when an **active** tunnel overlaps. It fires once, and again only if the overlap clears and comes back.
-- IPv4 only for now.
+- IPv4 and IPv6. Auto Start won't switch on a tunnel whose routes it can't read or parse.
 
 ## Your keys stay private
 

@@ -248,7 +248,10 @@ BarWidget {
     for (var i = 0; i < tunnels.length; i++) argv.push("uuid", tunnels[i].uuid)
     if (tunnels.length > 0) start(detailsProc, argv, gen)
     else { details = {}; _detailsGen = gen }
-    start(routeProc, ["ip", "-j", "-4", "route", "show", "scope", "link", "proto", "kernel"], gen)
+    // Both families as one JSON array. IPv6 on-link prefixes usually come from router adverts, not the
+    // kernel, so take all of main and let the parser drop gatewayed routes. No IPv6 in the kernel: none.
+    start(routeProc, ["sh", "-c", "set -e; printf '['; ip -j -4 route show scope link proto kernel; printf ','; " +
+      "if [ -e /proc/net/if_inet6 ]; then ip -j -6 route show table main; else printf '[]'; fi; printf ']'"], gen)
   }
 
   // The latest refresh's list, details and routes all succeeded.
@@ -390,8 +393,9 @@ BarWidget {
       autoProc.queue = autoProc.queue.slice(1)
       var t = tunnels.filter(function(x) { return x.uuid === uuid })[0]
       if (!t) continue
-      var d = details[uuid]   // routes not (fully) read: overlap unknown, so don't start it
-      var overlapping = d && d.routesKnown ? (overlaps[uuid] || []).length > 0 : undefined
+      var d = details[uuid]   // routes not (fully) read or not parseable: overlap unknown, so don't start it
+      var known = d && d.routesKnown && d.allowedIps.every(function(r) { return Model.parseCidr(r) !== null })
+      var overlapping = known ? (overlaps[uuid] || []).length > 0 : undefined
       var action = Model.onDemandAction(rules[uuid], networks, t.active, overlapping)
       if (!action) continue
       autoProc.command = ["nmcli", "-w", "20", "connection", action, "uuid", uuid]
